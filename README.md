@@ -8,8 +8,9 @@ your screen and does the clicking and typing. It thinks with your own ChatGPT ac
 > **Independent project.** Assistant JV is not made by, affiliated with, endorsed by or sponsored by OpenAI,
 > Apple, Microsoft or anyone else named here.
 
-**Status: new.** Version 1.0.0 is the first version. It needs testing on real Macs and Windows computers. Expect
-problems, watch it while it works, and please [report what goes wrong](https://github.com/atoharo/assistant-jv/issues).
+**Status: new.** This is the first version. It was built and tested automatically on Mac and Windows machines, but has
+had little use on real desks yet. Expect problems, watch it while it works, and please
+[report what goes wrong](https://github.com/atoharo/assistant-jv/issues).
 
 ## What it can do
 

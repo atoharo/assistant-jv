@@ -2,6 +2,7 @@
 
 use veilrig_core::action::{Action, WindowOp};
 use veilrig_core::confirm::PendingConfirm;
+use veilrig_core::safety::ConfirmKind;
 
 /// One line for the list on the main screen and the activity page. Never contains what was typed
 /// or copied: that can be private.
@@ -86,7 +87,21 @@ enum Risk {
     Other,
 }
 
-fn risk(reason: &str) -> Risk {
+/// The safety rules know what they ask about. Only questions about connected services come
+/// without a kind; for those the words decide.
+fn risk(p: &PendingConfirm) -> Risk {
+    match p.kind {
+        Some(ConfirmKind::Pay) => Risk::Money,
+        Some(ConfirmKind::Delete) => Risk::Delete,
+        Some(ConfirmKind::Command) => Risk::Command,
+        Some(ConfirmKind::Close) => Risk::Close,
+        Some(ConfirmKind::Send) => Risk::Send,
+        Some(ConfirmKind::Unknown | ConfirmKind::Other) => Risk::Other,
+        None => risk_of_words(p.reason.lines().next().unwrap_or_default()),
+    }
+}
+
+fn risk_of_words(reason: &str) -> Risk {
     let r = reason.to_lowercase();
     let words: Vec<&str> = r.split(|c: char| !c.is_alphanumeric()).collect();
     let has = |list: &[&str]| words.iter().any(|w| list.contains(w));
@@ -136,10 +151,7 @@ fn risk(reason: &str) -> Risk {
 
 /// Money and deleting need the button on the screen: anybody in the room can say yes.
 pub fn needs_button(p: &PendingConfirm) -> bool {
-    matches!(
-        risk(p.reason.lines().next().unwrap_or_default()),
-        Risk::Money | Risk::Delete
-    )
+    matches!(risk(p), Risk::Money | Risk::Delete)
 }
 
 /// What is shown, what is said, and the yes button.
@@ -160,7 +172,7 @@ pub fn question(p: &PendingConfirm) -> Asked {
     if !why.ends_with(['.', '?', '!']) {
         why.push('.');
     }
-    let (ask, yes) = match risk(head) {
+    let (ask, yes) = match risk(p) {
         Risk::Money if why.contains("cost money") => ("Shall I go ahead?", "Yes, go ahead"),
         Risk::Money => ("This may cost money. Shall I go ahead?", "Yes, go ahead"),
         Risk::Delete => ("Shall I delete it?", "Yes, delete it"),
@@ -243,6 +255,7 @@ mod tests {
             id: 1,
             action: "click".into(),
             reason: reason.into(),
+            kind: None,
         }
     }
 
@@ -256,6 +269,11 @@ mod tests {
         assert!(q("this presses the button \"Buy now, we send today\"").contains("cost money"));
         assert!(q("this presses the button \"Delete\"").contains("delete it?"));
         assert!(!q("this presses the button \"Border\"").contains("money"));
+        let closing = PendingConfirm {
+            kind: Some(ConfirmKind::Close),
+            ..waiting("Close “Order history” in Chrome?")
+        };
+        assert!(!needs_button(&closing) && question(&closing).said.ends_with("Shall I close it?"));
         let long = question(&waiting("type this in Terminal?\nls -la"));
         assert!(long.shown.ends_with("\nls -la") && !long.said.contains("ls -la"));
         assert!(needs_button(&waiting("this presses the button \"Pay\"")));

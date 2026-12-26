@@ -18,10 +18,14 @@ use veilrig_core::{Error, Result};
 /// ceiling is about 15 a second) and only guards against a runaway decode.
 const WHISPER_TOKENS_PER_SECOND: &str = "20";
 
-/// Silence appended after the speech, in 10 ms frames. The library's own default (10 s) makes a
-/// one-second command cost as much as an eleven-second one; Whisper only needs a little to notice
-/// that the speaker has finished.
-const WHISPER_TAIL_FRAMES: i32 = 300;
+/// Silence appended after the speech, in 10 ms frames. The library's default (10 s) makes a
+/// one-second command cost as much as an eleven-second one, and the small model does well with
+/// less. The turbo model does not: with 3 s it repeats short phrases without end ("Yes. Yes.
+/// Yes. ..."), so it keeps the default. Measured with `examples/speech_bench.rs`; measure again
+/// before changing this.
+fn tail_frames(model: &str) -> i32 {
+    if model == "whisper-small" { 300 } else { -1 }
+}
 
 /// Up to this length a doubtful transcript is checked against the other language.
 const SECOND_LOOK_SECONDS: usize = 8;
@@ -122,7 +126,7 @@ pub fn loader() -> Loader {
                     // Empty means "detect the language".
                     language: Some(language.unwrap_or("").to_string()),
                     task: Some("transcribe".into()),
-                    tail_paddings: WHISPER_TAIL_FRAMES,
+                    tail_paddings: tail_frames(&spec.id),
                     ..Default::default()
                 };
             }
@@ -185,5 +189,14 @@ impl Silero {
         self.0.flush();
         take(&self.0);
         n as f32 / 16_000.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_the_small_model_gets_short_padding() {
+        assert_eq!(super::tail_frames("whisper-small"), 300);
+        assert_eq!(super::tail_frames("whisper-turbo"), -1);
     }
 }

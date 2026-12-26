@@ -8,6 +8,7 @@
 
 use crate::action::Action;
 use crate::executor::Confirmer;
+use crate::safety::{ConfirmKind, ConfirmRequest};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -21,6 +22,8 @@ pub struct PendingConfirm {
     pub action: String,
     /// Why it needs a yes, e.g. `this presses the button "Send"`.
     pub reason: String,
+    /// What kind of step it is, when the safety rules asked.
+    pub kind: Option<ConfirmKind>,
 }
 
 impl PendingConfirm {
@@ -121,11 +124,28 @@ impl Confirmer for ConfirmBroker {
     }
 
     fn confirm_until(&self, action: &Action, reason: &str, stop: &AtomicBool) -> bool {
+        self.ask(action, reason.to_string(), None, stop)
+    }
+
+    fn confirm_request(&self, action: &Action, r: &ConfirmRequest, stop: &AtomicBool) -> bool {
+        self.ask(action, r.full(), Some(r.kind), stop)
+    }
+}
+
+impl ConfirmBroker {
+    fn ask(
+        &self,
+        action: &Action,
+        reason: String,
+        kind: Option<ConfirmKind>,
+        stop: &AtomicBool,
+    ) -> bool {
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         self.state.lock().unwrap().queue.push_back(PendingConfirm {
             id,
             action: action.name().to_string(),
-            reason: reason.to_string(),
+            reason,
+            kind,
         });
         self.notify();
         let deadline =
