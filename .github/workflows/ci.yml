@@ -49,11 +49,11 @@ jobs:
           toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --locked -p jv-chatgpt -p jv-speak -p jv-connect -p jv-app
       - run: cargo test --locked -p veilrig-core -p veilrig-agent -p veilrig-models
       # The others: only their unit tests.
       - run: cargo test --locked --lib -p veilrig-platform -p veilrig-voice
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   legal:
     runs-on: ubuntu-latest

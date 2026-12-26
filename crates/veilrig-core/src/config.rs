@@ -810,8 +810,10 @@ mod tests {
                 .as_deref(),
             Some("tl")
         );
-        let mut c = Config::default();
-        c.voice = VoiceConfig::assistant("Nova", "en", "/m".into());
+        let c = Config {
+            voice: VoiceConfig::assistant("Nova", "en", "/m".into()),
+            ..Default::default()
+        };
         let back = Config::from_toml(&c.to_toml().unwrap()).unwrap();
         assert_eq!(
             (back.voice.name_required, back.voice.wake_words),

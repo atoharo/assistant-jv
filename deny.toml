@@ -54,3 +54,9 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 
 [advisories]
 yanked = "warn"
+# Both only say "no longer maintained"; neither is a known security problem. `rrule` (repeating calendar
+# events) needs them. Look again when it has moved to another date library.
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "chrono: unmaintained, no known vulnerability" },
+  { id = "RUSTSEC-2026-0555", reason = "chrono-tz: unmaintained, no known vulnerability" },
+]
