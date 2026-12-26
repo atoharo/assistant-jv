@@ -3,6 +3,10 @@
 name: tryout
 on:
   workflow_dispatch:
+    inputs:
+      os:
+        description: Which computers
+        default: '["macos-15", "windows-latest"]'
 
 permissions:
   contents: read
@@ -12,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, windows-latest]
+        os: ${{ fromJSON(inputs.os) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -55,6 +59,8 @@ jobs:
       - name: Start the app and take a picture
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          GALLIUM_DRIVER: llvmpipe
         run: |
           mkdir shots | Out-Null
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
