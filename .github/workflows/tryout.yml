@@ -6,7 +6,7 @@ on:
     inputs:
       os:
         description: Which computers
-        default: '["macos-15", "windows-latest"]'
+        default: '["macos-26", "windows-latest"]'
 
 permissions:
   contents: read

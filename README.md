@@ -31,8 +31,8 @@ had little use on real desks yet. Expect problems, watch it while it works, and 
 
 ## Install
 
-Get the newest version from [Releases](https://github.com/atoharo/assistant-jv/releases/latest). If the page is
-empty, no version has been published yet.
+Get the newest version from [Releases](https://github.com/atoharo/assistant-jv/releases). A version marked
+"Pre-release" is for testing.
 
 ### Mac (macOS 12 or newer, Apple or Intel chip)
 
