@@ -275,5 +275,10 @@ jobs:
         run: |
           flags=()
           case "$VERSION" in *-*) flags+=(--prerelease);; esac
-          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
-            --draft --generate-notes --title "Assistant JV $VERSION" "${flags[@]}"
+          # A release made by hand on the website (that also makes the tag) only gets the files.
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+              --draft --generate-notes --title "Assistant JV $VERSION" "${flags[@]}"
+          fi
