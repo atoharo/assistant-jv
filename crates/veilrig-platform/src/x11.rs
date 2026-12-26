@@ -8,7 +8,7 @@ use veilrig_core::action::{MouseButton, WindowOp};
 use veilrig_core::frame::Frame;
 use veilrig_core::geometry::{Point, Rect, ScreenInfo};
 use veilrig_core::monitors::{self, MonitorInfo};
-use veilrig_core::platform::{DesktopInfo, Platform, WindowInfo};
+use veilrig_core::platform::{DesktopInfo, Platform, ScreenWindow, WindowInfo};
 use veilrig_core::{Error, Result};
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as _;
@@ -26,6 +26,8 @@ fn xerr(e: impl std::fmt::Display) -> Error {
 
 struct Atoms {
     net_client_list: u32,
+    net_client_list_stacking: u32,
+    net_wm_pid: u32,
     net_active_window: u32,
     net_wm_name: u32,
     utf8_string: u32,
@@ -151,6 +153,8 @@ impl X11Platform {
         };
         let atoms = Atoms {
             net_client_list: intern(b"_NET_CLIENT_LIST")?,
+            net_client_list_stacking: intern(b"_NET_CLIENT_LIST_STACKING")?,
+            net_wm_pid: intern(b"_NET_WM_PID")?,
             net_active_window: intern(b"_NET_ACTIVE_WINDOW")?,
             net_wm_name: intern(b"_NET_WM_NAME")?,
             utf8_string: intern(b"UTF8_STRING")?,
@@ -693,6 +697,80 @@ impl Platform for X11Platform {
             .into_iter()
             .filter_map(|w| self.window_info(w, active))
             .collect())
+    }
+
+    fn screen_windows(&self) -> Result<Vec<ScreenWindow>> {
+        let active = self.active_id();
+        let own = |w: u32| {
+            self.conn
+                .get_property(false, w, self.atoms.net_wm_pid, AtomEnum::CARDINAL, 0, 1)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .and_then(|r| r.value32().and_then(|mut i| i.next()))
+                == Some(std::process::id())
+        };
+        // Bottom to top, when the window manager says so.
+        let mut clients: Vec<u32> = self
+            .conn
+            .get_property(
+                false,
+                self.root,
+                self.atoms.net_client_list_stacking,
+                AtomEnum::WINDOW,
+                0,
+                4096,
+            )
+            .map_err(xerr)?
+            .reply()
+            .map_err(xerr)?
+            .value32()
+            .map(|i| i.collect())
+            .unwrap_or_default();
+        clients.reverse();
+        let known: Vec<WindowInfo> = if clients.is_empty() {
+            self.list_windows()?
+        } else {
+            clients
+                .iter()
+                .filter_map(|w| self.window_info(*w, active))
+                .collect()
+        };
+        // Menus, tool tips and the like, which no list of the window manager has.
+        let tree = self
+            .conn
+            .query_tree(self.root)
+            .map_err(xerr)?
+            .reply()
+            .map_err(xerr)?;
+        let mut out: Vec<ScreenWindow> = tree
+            .children
+            .into_iter()
+            .rev()
+            .filter(|w| !known.iter().any(|k| k.id == u64::from(*w)))
+            .filter(|w| {
+                self.conn
+                    .get_window_attributes(*w)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .is_some_and(|a| {
+                        a.map_state == MapState::VIEWABLE
+                            && a.class == xproto::WindowClass::INPUT_OUTPUT
+                    })
+            })
+            .filter_map(|w| {
+                Some(ScreenWindow {
+                    window: self.window_info(w, active)?,
+                    own: own(w),
+                    solid: false,
+                })
+            })
+            .collect();
+        out.extend(known.into_iter().map(|window| ScreenWindow {
+            own: own(window.id as u32),
+            window,
+            solid: true,
+        }));
+        Ok(out)
     }
 
     fn active_window(&self) -> Result<Option<WindowInfo>> {

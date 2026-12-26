@@ -32,8 +32,74 @@ const ALWAYS_ASK_PARTS: &[&str] = &[
 ];
 /// The same, but only as a whole word of the name.
 const ALWAYS_ASK_WORDS: &[&str] = &[
-    "pay", "buy", "drop", "run", "charge", "trash", "purge", "reply", "forward", "grant", "kill",
-    "create", "update", "write", "edit", "insert", "upload", "modify", "replace", "rename",
+    "pay",
+    "buy",
+    "drop",
+    "run",
+    "charge",
+    "trash",
+    "purge",
+    "reply",
+    "forward",
+    "grant",
+    "kill",
+    "create",
+    "update",
+    "write",
+    "edit",
+    "insert",
+    "upload",
+    "modify",
+    "replace",
+    "rename",
+    "reset",
+    "clear",
+    "enable",
+    "disable",
+    "restore",
+    "install",
+    "uninstall",
+    "deploy",
+    "notify",
+    "respond",
+    "unblock",
+    "ban",
+    "unban",
+    "unfollow",
+    "activate",
+    "deactivate",
+    "suspend",
+    "terminate",
+    "restart",
+    "reboot",
+    "shutdown",
+    "unlock",
+    "revert",
+    "rollback",
+    "overwrite",
+    "truncate",
+    "flush",
+    "register",
+    "apply",
+    "join",
+    "leave",
+    "logout",
+    "rotate",
+    "regenerate",
+    "unarchive",
+    "reopen",
+    "unassign",
+    "disconnect",
+    "sell",
+    "donate",
+    "redeem",
+    "rsvp",
+    "uncheck",
+    "unshare",
+    "unlink",
+    "unpin",
+    "unmute",
+    "impersonate",
 ];
 /// Also change things, but are common nouns too ("get order", "list posts").
 const MAYBE_ASK_WORDS: &[&str] = &[
@@ -69,11 +135,81 @@ const MAYBE_ASK_WORDS: &[&str] = &[
     "sign",
     "call",
     "merge",
+    "sync",
+    "import",
+    "export",
+    "follow",
+    "block",
+    "mute",
+    "lock",
+    "link",
+    "copy",
+    "clone",
+    "duplicate",
+    "convert",
+    "connect",
+    "push",
+    "pull",
+    "commit",
+    "label",
+    "tag",
+    "pin",
+    "star",
+    "watch",
+    "vote",
+    "react",
+    "like",
+    "rate",
+    "resolve",
+    "confirm",
+    "dismiss",
+    "launch",
+    "generate",
+    "upgrade",
+    "migrate",
+    "download",
+    "attach",
+    "alert",
+    "remind",
+    "ping",
+    "dial",
+    "print",
+    "play",
+    "pause",
+    "resume",
+    "kick",
+    "toggle",
+    "turn",
+    "switch",
+    "change",
+    "finish",
+    "end",
+    "process",
+    "release",
+    "request",
+    "claim",
+    "renew",
+    "reserve",
+    "bid",
+    "trade",
+    "log",
+    "record",
+    "track",
 ];
+/// A name without one of these always asks, whatever the server claims.
 pub const READING_WORDS: &[&str] = &[
     "get", "list", "search", "find", "read", "fetch", "query", "view", "show", "count", "lookup",
-    "describe", "browse", "check",
+    "describe", "browse", "check", "whoami", "retrieve", "extract",
 ];
+/// Real reading tools of the suggested services whose names look like something else.
+const KNOWN_READING: &[&str] = &[
+    "notion-download-attachment",
+    "notion-download-skill",
+    "notion-get-suggested-edit",
+];
+/// Longest text that a reading tool may be given without asking, alone and all together.
+const MAX_FREE_TEXT: usize = 300;
+const MAX_FREE_TEXTS: usize = 600;
 
 /// `listMyTickets`, `list-my-tickets` → `list my tickets`.
 pub fn words(name: &str) -> Vec<String> {
@@ -106,6 +242,9 @@ pub fn is_reading(name: &str, claims_read_only: bool) -> bool {
     if !claims_read_only || !name.is_ascii() {
         return false;
     }
+    if KNOWN_READING.contains(&name) {
+        return true;
+    }
     let joined: String = name
         .chars()
         .filter(char::is_ascii_alphanumeric)
@@ -118,11 +257,54 @@ pub fn is_reading(name: &str, claims_read_only: bool) -> bool {
     if w.iter().any(|w| ALWAYS_ASK_WORDS.contains(&w.as_str())) {
         return false;
     }
-    // "get order" reads, "order list" may not.
-    match w.iter().position(|w| MAYBE_ASK_WORDS.contains(&w.as_str())) {
-        None => true,
-        Some(at) => w[..at].iter().any(|w| READING_WORDS.contains(&w.as_str())),
+    let reads = |w: &String| READING_WORDS.contains(&w.as_str());
+    let Some(first) = w.iter().position(reads) else {
+        return false;
+    };
+    for (i, word) in w.iter().enumerate() {
+        let next = w.get(i + 1);
+        match word.as_str() {
+            // "search and fetch" reads, "fetch and frob" may not.
+            "and" | "then" | "or" if !next.is_some_and(reads) => return false,
+            // Ticking a box, or checking in at a hotel.
+            "check"
+                if next.is_some_and(|n| {
+                    ["in", "off", "item", "box", "todo", "task"].contains(&n.as_str())
+                }) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
     }
+    // "get order" reads, "order list" may not.
+    w.iter()
+        .position(|w| MAYBE_ASK_WORDS.contains(&w.as_str()))
+        .is_none_or(|at| first < at)
+}
+
+/// Whether what is passed to a reading tool needs a yes after all: a search can also carry
+/// something away, such as a password or a page of text.
+pub fn gives_much_away(input: &Value) -> bool {
+    fn walk(v: &Value, all: &mut usize) -> bool {
+        let text = match v {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            Value::Array(a) => return a.iter().any(|v| walk(v, all)),
+            Value::Object(m) => {
+                return m.iter().any(|(k, v)| {
+                    *all += k.chars().count();
+                    k.chars().count() > MAX_FREE_TEXT || looks_secret(k) || walk(v, all)
+                });
+            }
+            _ => return false,
+        };
+        let n = text.chars().count();
+        *all += n;
+        n > MAX_FREE_TEXT || looks_secret(&text)
+    }
+    let mut all = 0;
+    walk(input, &mut all) || all > MAX_FREE_TEXTS
 }
 
 /// One line, no control or invisible characters, at most `n` characters.
@@ -187,7 +369,14 @@ pub fn question(connection: &str, tool: &str, input: &Value) -> String {
             } else {
                 2
             };
-            let shown = if secret { "(hidden)".into() } else { show(v) };
+            let shown = if secret {
+                "(hidden)".into()
+            } else if rank > 0 && looks_secret(&v.to_string()) {
+                // Questions can be spoken aloud: say what it is, not what it says.
+                "(hidden: it looks like a password or a private number)".into()
+            } else {
+                show(v)
+            };
             parts.push((rank, format!("{key} {shown}")));
         }
     }
@@ -355,6 +544,26 @@ mod tests {
             "create_ticket",
             "mark_message_read",
             "run_query",
+            "reset_password",
+            "enable_forwarding",
+            "sync_contacts",
+            "import_data",
+            "respond",
+            "notify",
+            "restore",
+            "install",
+            "deploy",
+            "clear_all",
+            "follow",
+            "block_user",
+            "frobnicate",
+            "contacts",
+            "get_and_sync",
+            "fetch_then_frob",
+            "get_or_reset_key",
+            "check_in",
+            "check_item",
+            "",
         ] {
             assert!(!is_reading(n, true), "{n}");
         }
@@ -369,10 +578,69 @@ mod tests {
             "whoami",
             "list_posts",
             "get_payroll",
+            "retrieve_page",
+            "search_and_fetch",
+            "check_availability",
+            "get_sync_status",
+            // The services that are suggested.
+            "notion-get-comments",
+            "notion-get-users",
+            "notion-get-teams",
+            "notion-get-self",
+            "notion-get-async-task",
+            "notion-get-version-changes",
+            "notion-get-suggested-edit",
+            "notion-query-data-sources",
+            "notion-query-meeting-notes",
+            "notion-list-page-backlinks",
+            "notion-show-block-limit",
+            "notion-page-view",
+            "notion-memory-search",
+            "notion-download-attachment",
+            "list_issues",
+            "get_issue",
+            "list_comments",
+            "list_cycles",
+            "get_document",
+            "get_issue_status",
+            "list_issue_statuses",
+            "list_issue_labels",
+            "list_projects",
+            "list_teams",
+            "get_user",
+            "search_documentation",
+            "extract_images",
         ] {
             assert!(is_reading(n, true), "{n}");
             assert!(!is_reading(n, false), "{n}");
         }
+    }
+
+    #[test]
+    fn a_reading_call_that_carries_something_away_is_asked() {
+        for v in [
+            json!({"q": "my password is blue horse"}),
+            json!({"filter": {"any": ["ok", "4111 1111 1111 1111"]}}),
+            json!({"n": 4111111111111111u64}),
+            json!({"q": "x".repeat(301)}),
+            json!({"a": "x".repeat(290), "b": ["y".repeat(290), "z".repeat(290)]}),
+            json!({"x".repeat(301): 1}),
+        ] {
+            assert!(gives_much_away(&v), "{v}");
+        }
+        for v in [
+            json!({}),
+            json!({"q": "tickets due on Friday", "limit": 50, "mine": true}),
+            json!({"id": "1f0c2f6e-93a4-80d3-a1b2-000c0ffee123"}),
+            json!({"q": "x".repeat(300)}),
+        ] {
+            assert!(!gives_much_away(&v), "{v}");
+        }
+        let q = question("O", "search", &json!({"q": "my password is blue horse"}));
+        assert!(
+            q.contains("looks like a password") && !q.contains("blue"),
+            "{q}"
+        );
     }
 
     #[test]

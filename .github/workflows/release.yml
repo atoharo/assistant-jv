@@ -21,6 +21,11 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # The crate sherpa-onnx-sys downloads its ready-made libraries without checking them. The jobs
+  # below fetch the same files first and check them; the crate then takes them from
+  # SHERPA_ONNX_ARCHIVE_DIR and stops with an error if the one it wants is not there.
+  # After an update of that crate: new version, new names (see its build.rs), new checksums.
+  SHERPA_VERSION: 2.0.4
 
 jobs:
   # The version, and the licence texts of exactly the crates in this build.
@@ -49,6 +54,10 @@ jobs:
             fi
             v="$tag"
           fi
+          sherpa=$(sed -n '/^name = "sherpa-onnx-sys"$/{n;s/^version = "\(.*\)"/\1/p;}' Cargo.lock)
+          if [ "$sherpa" != "$SHERPA_VERSION" ]; then
+            echo "Cargo.lock has sherpa-onnx-sys $sherpa; update the version and checksums here"; exit 1
+          fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
           # An MSI version is numbers only: 1.2.3-rc1 becomes 1.2.3.
           echo "msi=${v%%-*}" >> "$GITHUB_OUTPUT"
@@ -63,7 +72,7 @@ jobs:
           echo "$CARGO_ABOUT_SHA256  $name.tar.gz" | sha256sum -c -
           tar xzf "$name.tar.gz"
           cd "$GITHUB_WORKSPACE"
-          CARGO_ABOUT="$RUNNER_TEMP/$name/cargo-about" scripts/third-party.sh
+          CARGO_ABOUT="$RUNNER_TEMP/$name/cargo-about" bash scripts/third-party.sh
           python3 packaging/windows/terms-rtf.py legal/TERMS.md terms.rtf
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
@@ -95,8 +104,22 @@ jobs:
           toolchain: stable
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.ref_type != 'tag'   # what people get is built from nothing
         with:
           shared-key: release-macos
+      - name: Speech libraries, checked
+        env:
+          ARM64_SHA256: 9ad41dac6b0dec78a6750a494eb596c9eadce91e0f232bfe1b361b1ced7cd25e
+          X64_SHA256: 70a47de34c8a1708d80720940b3f197fefef690fd6837e1cbb1772527041a9a2
+        run: |
+          mkdir -p "$RUNNER_TEMP/sherpa" && cd "$RUNNER_TEMP/sherpa"
+          get() {
+            curl -sSfL --retry 3 -O "https://github.com/k2-fsa/sherpa-onnx/releases/download/v$SHERPA_VERSION/$1"
+            echo "$2  $1" | shasum -a 256 -c -
+          }
+          get "sherpa-onnx-v$SHERPA_VERSION-osx-arm64-static-lib.tar.bz2" "$ARM64_SHA256"
+          get "sherpa-onnx-v$SHERPA_VERSION-osx-x64-static-lib.tar.bz2" "$X64_SHA256"
+          echo "SHERPA_ONNX_ARCHIVE_DIR=$PWD" >> "$GITHUB_ENV"
       - name: Build for both chips
         run: |
           for t in aarch64-apple-darwin x86_64-apple-darwin; do
@@ -126,11 +149,11 @@ jobs:
           test -n "$id"
           echo "SIGN_IDENTITY=$id" >> "$GITHUB_ENV"
       # The universal program is made; the build folders are large, and the disk image needs room.
-      - name: Free disk space (a tagged build is not cached)
+      - name: Free disk space (a build by hand keeps them for the cache)
         if: github.ref_type == 'tag'
         run: rm -rf target/aarch64-apple-darwin target/x86_64-apple-darwin
       - name: App and disk image
-        run: packaging/macos/build-app.sh "$VERSION" universal/assistant-jv dist
+        run: bash packaging/macos/build-app.sh "$VERSION" universal/assistant-jv dist
       - name: Notarize (only when signed)
         if: ${{ env.SIGN_IDENTITY != '' }}
         env:
@@ -151,7 +174,8 @@ jobs:
           for f in TERMS.md PRIVACY.md DISCLAIMER.md THIRD_PARTY.md ONNXRUNTIME_NOTICES.txt LICENSE NOTICE; do
             test -s "$app/Contents/Resources/Legal/$f"; test -s "$RUNNER_TEMP/dmg/Legal/$f"
           done
-          hdiutil detach "$RUNNER_TEMP/dmg"
+          # Spotlight may still be reading it.
+          hdiutil detach "$RUNNER_TEMP/dmg" || { sleep 5; hdiutil detach "$RUNNER_TEMP/dmg" -force; }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: installer-macos
@@ -178,19 +202,33 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.ref_type != 'tag'
         with:
           shared-key: release-windows
+      - name: Speech library, checked
+        shell: bash
+        env:
+          X64_SHA256: e20324f24f74efd6977b7b17bd21f0304e019c49f57f03fc81b40302c29a2be3
+        run: |
+          mkdir -p "$RUNNER_TEMP/sherpa" && cd "$RUNNER_TEMP/sherpa"
+          name="sherpa-onnx-v$SHERPA_VERSION-win-x64-static-MT-Release-lib.tar.bz2"
+          curl -sSfL --retry 3 -O "https://github.com/k2-fsa/sherpa-onnx/releases/download/v$SHERPA_VERSION/$name"
+          echo "$X64_SHA256  $name" | sha256sum -c -
+          echo "SHERPA_ONNX_ARCHIVE_DIR=$(cygpath -w "$PWD")" >> "$GITHUB_ENV"
       - run: cargo build --release --locked -p jv-app
       # WiX 5: the last version without the maintenance-fee terms that came with WiX 6.
       - name: Install WiX
+        shell: bash
         run: |
           dotnet tool install --global wix --version 5.0.2
-          wix extension add -g WixToolset.UI.wixext/5.0.2
+          # `wix` alone could be another version that is on the machine already.
+          echo "WIX_EXE=$(cygpath -m "$USERPROFILE")/.dotnet/tools/wix.exe" >> "$GITHUB_ENV"
+          "$(cygpath "$USERPROFILE")/.dotnet/tools/wix.exe" extension add -g WixToolset.UI.wixext/5.0.2
       - name: Installer
         shell: bash
         run: |
-          mkdir dist
-          wix build -arch x64 -ext WixToolset.UI.wixext -d "Version=$MSI_VERSION" \
+          mkdir -p dist
+          "$WIX_EXE" build -arch x64 -ext WixToolset.UI.wixext -d "Version=$MSI_VERSION" \
             -d 'SourceDir=target\release' -d 'Root=.' -d 'TermsRtf=terms.rtf' \
             'packaging\windows\assistant-jv.wxs' -o "dist/Assistant-JV-$VERSION-windows-x64.msi"
       - name: Install it and look
@@ -202,6 +240,7 @@ jobs:
           foreach ($f in "assistant-jv.exe","Legal\TERMS.txt","Legal\PRIVACY.txt","Legal\DISCLAIMER.txt","Legal\THIRD_PARTY.txt","Legal\ONNXRUNTIME_NOTICES.txt","Legal\LICENSE.txt","Legal\NOTICE.txt") {
             if (-not (Test-Path "$d\$f")) { throw "$f is missing" }
           }
+          if (-not (Test-Path "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Assistant JV.lnk")) { throw "no Start-menu shortcut" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: installer-windows
@@ -223,7 +262,7 @@ jobs:
           pattern: installer-*
           merge-multiple: true
       - name: Checksums
-        run: cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+        run: cd dist && ls ./*.dmg ./*.msi && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
       - name: Draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

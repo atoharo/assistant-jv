@@ -115,7 +115,6 @@ pub struct ChatGpt(Arc<Inner>);
 
 struct Inner {
     dir: PathBuf,
-    host_id: String,
     ep: Endpoints,
     http: reqwest::Client,
     /// Held while tokens are being renewed or replaced, so that happens one at a time.
@@ -129,6 +128,8 @@ struct State {
     saved: Saved,
     /// The last write failed, so what is on disk is older than `saved`.
     unsaved: bool,
+    /// Goes up with every sign-out. A sign-in or renewal that began before one saves nothing.
+    departures: u64,
 }
 
 impl fmt::Debug for ChatGpt {
@@ -258,7 +259,7 @@ impl ChatGpt {
     pub fn with_endpoints(dir: impl Into<PathBuf>, ep: Endpoints) -> anyhow::Result<Self> {
         let dir = dir.into();
         store::prepare(&dir)?;
-        let host_id = store::host_id(&dir)?;
+        store::host_id(&dir)?;
         let saved = store::load(&dir)?.unwrap_or_else(|| {
             tracing::warn!("the saved ChatGPT sign-in is damaged; signing in again will fix it");
             Saved::default()
@@ -274,13 +275,13 @@ impl ChatGpt {
         }
         Ok(Self(Arc::new(Inner {
             dir,
-            host_id,
             http: http.build()?,
             ep,
             gate: Default::default(),
             state: Mutex::new(State {
                 saved,
                 unsaved: false,
+                departures: 0,
             }),
             first_model: Mutex::new(None),
         })))
@@ -300,7 +301,8 @@ impl ChatGpt {
     }
 
     /// Sign in with the system browser. `open_browser` gets the address to open. Gives up after
-    /// five minutes. Dropping the future cancels it and frees the port.
+    /// five minutes. Dropping the future cancels it: the port is freed at once and no account is
+    /// saved. Signing out while it waits has the same result, but the page stays open.
     ///
     /// Someone who signed in here before signs in to the same account again; to use a different
     /// one, call [`ChatGpt::use_another_account`] first.
@@ -309,14 +311,25 @@ impl ChatGpt {
         open_browser: impl FnOnce(&str) -> std::io::Result<()> + Send,
     ) -> Result<Status, AuthError> {
         self.sync();
-        let prior = guard(&self.0.state).saved.clone();
+        let (prior, departures) = {
+            let state = guard(&self.0.state);
+            (state.saved.clone(), state.departures)
+        };
+        // Read now, not at the start of the app: after "Delete my data" it is a new one.
+        let host_id = store::prepare(&self.0.dir)
+            .and_then(|()| store::host_id(&self.0.dir))
+            .map_err(|_| {
+                AuthError::other(
+                    "I could not save anything on this computer. Check the free space, then try again.",
+                )
+            })?;
         let attempt = Attempt::new()?;
         // Listen before the browser opens, so the answer cannot arrive too early.
         let (listener, port) = oauth::listen(self.0.ep.callback_port).await?;
         let redirect = oauth::redirect_uri(port);
         let url = attempt.url(&Ask {
             endpoint: &self.0.ep.authorize,
-            host_id: &self.0.host_id,
+            host_id: &host_id,
             redirect: &redirect,
             client_id: prior.client_id.as_deref(),
             email: &prior.email,
@@ -333,7 +346,7 @@ impl ChatGpt {
         .await
         .map_err(|_| AuthError::other("The sign-in took too long. Please try again."))?;
         let result = self
-            .finish_sign_in(&attempt, &prior, &redirect, &callback.params)
+            .finish_sign_in(&attempt, &prior, departures, &redirect, &callback.params)
             .await;
         callback.answer(&result).await;
         result
@@ -343,6 +356,7 @@ impl ChatGpt {
         &self,
         attempt: &Attempt,
         prior: &Saved,
+        departures: u64,
         redirect: &str,
         params: &HashMap<String, String>,
     ) -> Result<Status, AuthError> {
@@ -402,10 +416,17 @@ impl ChatGpt {
         let _gate = self.0.gate.lock().await;
         let _lock = self.lock().await?;
         self.sync();
+        let mut state = guard(&self.0.state);
+        if state.departures != departures {
+            drop(state);
+            self.revoke_later(client_id.clone(), answer.refresh_token);
+            return Err(AuthError::other(
+                "You signed out before the sign-in was finished. Please try again.",
+            ));
+        }
         if prior.sub.as_ref().is_some_and(|s| *s != who.sub) {
             // Never put one account's tokens under another's client id. With no tokens left to
             // protect, forget the old account so the next try starts fresh with the new one.
-            let mut state = guard(&self.0.state);
             if state.saved.tokens.is_none() {
                 self.replace(&mut state, Saved::default());
                 return Err(AuthError::other(
@@ -431,63 +452,68 @@ impl ChatGpt {
                 id: id_token,
             }),
         };
-        self.replace(&mut guard(&self.0.state), saved);
+        self.replace(&mut state, saved);
+        drop(state);
         *guard(&self.0.first_model) = None;
         Ok(self.status())
     }
 
-    /// Sign out: the tokens are deleted here at once, then cancelled at OpenAI if it can be
-    /// reached. The next sign-in goes to the same account, without asking for a new registration.
+    /// Sign out: the tokens are deleted here and this returns; they are cancelled at OpenAI in the
+    /// background, if it can be reached. The next sign-in goes to the same account, without asking
+    /// for a new registration.
     pub async fn sign_out(&self) {
-        self.leave(false).await
+        self.leave(false)
     }
 
-    /// Sign out and forget the account, so the next sign-in can be with a different one.
+    /// Sign out and forget the account, so the next sign-in can be with a different one. Does not
+    /// wait for OpenAI either.
     pub async fn use_another_account(&self) {
-        self.leave(true).await
+        self.leave(true)
     }
 
-    async fn leave(&self, forget: bool) {
-        let me = self.clone();
-        // In its own task, so it finishes even if the caller stops waiting.
-        let task = tokio::spawn(async move {
-            let old = {
-                let _gate = me.0.gate.lock().await;
-                // Signing out goes ahead even if another copy will not let go of the lock.
-                let _lock = me.lock().await;
-                me.sync();
-                let mut state = guard(&me.0.state);
-                let mut next = if forget {
-                    Saved::default()
-                } else {
-                    state.saved.clone()
-                };
-                next.tokens = None;
-                next.ended = false;
-                next.email.clear();
-                next.name.clear();
-                let old = std::mem::replace(&mut state.saved, next.clone());
-                if store::save(&me.0.dir, &next).is_err() && store::delete(&me.0.dir).is_err() {
-                    tracing::warn!("could not delete the saved ChatGPT sign-in");
-                    state.unsaved = true;
-                } else {
-                    state.unsaved = false;
-                }
-                *guard(&me.0.first_model) = None;
-                old
+    /// Waits for nothing, also not for a renewal that is under way: that one sees `departures`
+    /// and saves nothing.
+    fn leave(&self, forget: bool) {
+        self.sync();
+        let old = {
+            let mut state = guard(&self.0.state);
+            state.departures += 1;
+            let mut next = if forget {
+                Saved::default()
+            } else {
+                state.saved.clone()
             };
-            let refresh = old.tokens.and_then(|t| t.refresh);
-            if let (Some(client), Some(token)) = (old.client_id, refresh) {
-                let revoke = me.revoke(&client, &token);
-                if !matches!(
-                    tokio::time::timeout(Duration::from_secs(15), revoke).await,
-                    Ok(true)
-                ) {
-                    tracing::warn!("signed out here, but OpenAI could not be told");
-                }
+            next.tokens = None;
+            next.ended = false;
+            next.email.clear();
+            next.name.clear();
+            let old = std::mem::replace(&mut state.saved, next.clone());
+            state.unsaved =
+                store::save(&self.0.dir, &next).is_err() && store::delete(&self.0.dir).is_err();
+            if state.unsaved {
+                tracing::warn!("could not delete the saved ChatGPT sign-in");
+            }
+            old
+        };
+        *guard(&self.0.first_model) = None;
+        if let Some(client) = old.client_id {
+            self.revoke_later(client, old.tokens.and_then(|t| t.refresh));
+        }
+    }
+
+    /// Cancel a refresh token at OpenAI, in a task of its own and for 15 seconds at most.
+    fn revoke_later(&self, client_id: String, token: Option<String>) {
+        let Some(token) = token else { return };
+        let me = self.clone();
+        tokio::spawn(async move {
+            let revoke = me.revoke(&client_id, &token);
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(15), revoke).await,
+                Ok(true)
+            ) {
+                tracing::warn!("signed out here, but OpenAI could not be told");
             }
         });
-        let _ = task.await;
     }
 
     async fn revoke(&self, client_id: &str, token: &str) -> bool {
@@ -571,7 +597,11 @@ impl ChatGpt {
     /// reading. If our own last write failed, ours is the newer one.
     fn sync(&self) {
         let mut state = guard(&self.0.state);
-        if state.unsaved {
+        if state.unsaved && !self.0.dir.exists() {
+            // Everything was deleted: do not bring the old account back.
+            state.saved = Saved::default();
+            state.unsaved = false;
+        } else if state.unsaved {
             state.unsaved = store::save(&self.0.dir, &state.saved).is_err();
         } else if let Ok(Some(saved)) = store::load(&self.0.dir) {
             state.saved = saved;
@@ -632,7 +662,10 @@ impl ChatGpt {
         if let Some(t) = self.usable(rejected)? {
             return Ok(t);
         }
-        let saved = guard(&self.0.state).saved.clone();
+        let (saved, departures) = {
+            let state = guard(&self.0.state);
+            (state.saved.clone(), state.departures)
+        };
         let (Some(client_id), Some(old)) = (&saved.client_id, &saved.tokens) else {
             return Err(Problem::SignInAgain.into());
         };
@@ -651,6 +684,15 @@ impl ChatGpt {
                 .await
             }
         };
+        let mut state = guard(&self.0.state);
+        if state.departures != departures {
+            // Signed out meanwhile. The token we just got is one that nobody will use.
+            drop(state);
+            if let Ok(a) = answer {
+                self.revoke_later(client_id.clone(), a.refresh_token);
+            }
+            return Err(Problem::NotSignedIn.into());
+        }
         match answer {
             Ok(a) => {
                 let tokens = Tokens {
@@ -665,7 +707,7 @@ impl ChatGpt {
                     tokens: Some(tokens),
                     ..saved.clone()
                 };
-                self.replace(&mut guard(&self.0.state), next);
+                self.replace(&mut state, next);
                 if plan {
                     Ok(a.access_token)
                 } else {
@@ -678,7 +720,7 @@ impl ChatGpt {
                     ended: true,
                     ..saved.clone()
                 };
-                self.replace(&mut guard(&self.0.state), next);
+                self.replace(&mut state, next);
                 Err(Problem::SignInAgain.into())
             }
             // A passing failure: the old token may have a little life left.

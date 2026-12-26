@@ -2,6 +2,7 @@
 //! window is up), and it never reads technical messages aloud.
 
 use async_trait::async_trait;
+use jv_chatgpt::Problem;
 use jv_speak::Voice;
 use std::sync::{Arc, RwLock};
 use veilrig_core::Result;
@@ -15,7 +16,9 @@ pub struct Mouth {
 
 impl Mouth {
     pub fn set(&self, v: Option<Voice>) {
-        *self.voice.write().unwrap() = v;
+        let old = std::mem::replace(&mut *self.voice.write().unwrap(), v);
+        // Dropping the old voice waits for its thread: not while others wait for the lock.
+        drop(old);
     }
     pub fn get(&self) -> Option<Voice> {
         self.voice.read().unwrap().clone()
@@ -31,13 +34,9 @@ impl Tts for Mouth {
         "assistant-voice"
     }
     async fn speak(&self, text: &str) -> Result<()> {
-        let text = plain(text);
-        if text.is_empty() {
-            return Ok(());
-        }
         match self.get() {
             Some(v) => v
-                .say(&text)
+                .say(text)
                 .await
                 .map_err(|e| veilrig_core::Error::platform(e.to_string())),
             None => Ok(()),
@@ -45,10 +44,27 @@ impl Tts for Mouth {
     }
 }
 
+/// The words for a known problem. "Other" problems carry their own explanation.
+pub fn problem_text(p: &Problem, message: &str) -> String {
+    if *p == Problem::Other {
+        let own = message.replace(Problem::Other.marker(), "");
+        let own = own.split_whitespace().collect::<Vec<_>>().join(" ");
+        let own = own
+            .trim_start_matches("Something went wrong.")
+            .trim()
+            .trim_start_matches("model error:")
+            .trim();
+        if !own.is_empty() && !own.contains(['{', '<']) {
+            return own.chars().take(300).collect();
+        }
+    }
+    jv_chatgpt::plain(p).to_string()
+}
+
 /// Replace technical text by something worth hearing.
 pub fn plain(text: &str) -> String {
     if let Some(p) = jv_chatgpt::problem_of(text) {
-        return jv_chatgpt::plain(&p).to_string();
+        return problem_text(&p, text);
     }
     let t = text.trim();
     let failed = t.starts_with("Something went wrong.");

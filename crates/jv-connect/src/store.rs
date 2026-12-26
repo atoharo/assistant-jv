@@ -1,22 +1,42 @@
 //! Private files: readable by this user only, replaced in one step so a crash never leaves half
 //! a file. On Windows they sit in the person's own profile folder.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
+    /// True after "Delete my data". Held during every write, so none is under way when it changes.
+    closed: Arc<Mutex<bool>>,
 }
 
 impl Store {
     pub fn open(dir: PathBuf) -> Result<Self> {
-        let s = Self { dir };
+        let s = Self {
+            dir,
+            closed: Arc::default(),
+        };
         s.make_dir()?;
         Ok(s)
+    }
+
+    fn closed(&self) -> MutexGuard<'_, bool> {
+        self.closed.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// From now on nothing is written, until [`reopen`](Self::reopen).
+    pub fn close(&self) {
+        *self.closed() = true;
+    }
+
+    /// Allow writing again; the folder is made by the next [`save`](Self::save).
+    pub fn reopen(&self) {
+        *self.closed() = false;
     }
 
     fn make_dir(&self) -> Result<()> {
@@ -45,6 +65,10 @@ impl Store {
     }
 
     pub fn save<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
+        let closed = self.closed();
+        if *closed {
+            bail!("Your data has just been deleted, so nothing is saved now.");
+        }
         self.make_dir()?;
         let bytes = serde_json::to_vec_pretty(value)?;
         let tmp = self

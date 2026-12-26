@@ -134,9 +134,11 @@ mod imp {
             true
         }
         fn held(&self, sym: u32) -> bool {
-            mac_keycodes_for_keysym(sym).iter().any(|&code| {
-                CGEventSource::key_state(CGEventSourceStateID::CombinedSessionState, code)
-            })
+            // Only the real keyboard: the combined session state also has the keys that the agent
+            // presses itself, and its own Escape would then stop it.
+            mac_keycodes_for_keysym(sym)
+                .iter()
+                .any(|&code| CGEventSource::key_state(CGEventSourceStateID::HIDSystemState, code))
         }
         fn knows(&self, sym: u32) -> bool {
             !mac_keycodes_for_keysym(sym).is_empty()

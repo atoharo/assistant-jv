@@ -7,7 +7,8 @@ these terms or using the app, you agree to them. If you do not agree, do not use
 ## What the app does
 
 Assistant JV listens for its name, looks at your screen, and uses your mouse and keyboard to do what you
-ask. It decides what to do with an AI model from OpenAI, through your own ChatGPT account.
+ask. For a few seconds after it has spoken, it also listens without its name. It decides what to do with
+an AI model from OpenAI, through your own ChatGPT account.
 
 ## The risks
 
@@ -22,8 +23,11 @@ ask. It decides what to do with an AI model from OpenAI, through your own ChatGP
 - You are responsible for what you ask the app to do and for what it does on your computer and accounts.
 - Watch it work. You can stop it at any time with the stop button, by saying "stop", or by pressing Escape
   twice.
-- The app is made to ask before risky actions, such as sending, paying or deleting. **This can fail.** Do
-  not rely on it as your only protection.
+- The app is designed to ask you before risky actions, such as sending, paying, deleting, or running a command.
+  It is also designed not to type into password fields and not to type card numbers. **It can miss some.** It
+  decides by words and names it can see, and those can be missing, unusual or misleading. Do not rely on it as
+  your only protection.
+- When it asks, read the question before you say yes.
 - Do not use it for payments, banking, passwords, or anything where a mistake could hurt someone or cost
   you more than you can accept.
 - Read what it wrote before you rely on it or send it.
@@ -55,7 +59,8 @@ permission of a parent or guardian, who should read these terms with you.
 ## Connections you add
 
 If you connect the app to another service, that service receives the requests the app makes to it, and its
-own terms apply. Connect only services you trust.
+own terms apply. The app is designed to ask before it changes something there. It goes by what the service says
+about its tools and by their names, and both can be wrong. Connect only services you trust.
 
 ## No warranty
 

@@ -24,6 +24,32 @@ pub struct WindowInfo {
     pub active: bool,
 }
 
+/// What a person would see under the pointer (or with the keyboard focus).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ControlInfo {
+    /// The label, or empty when it has none that can be read. Never the contents of a field.
+    pub name: String,
+    /// Lower-case role in the words of [`crate::a11y`]: `button`, `link`, `menu item`,
+    /// `text field`, `text area`, `row`, `text`, `group`, ...
+    pub role: String,
+    /// Text can be typed into it.
+    pub editable: bool,
+    /// A password field, or the system says that secret input is going on.
+    pub secure: bool,
+}
+
+/// A window as the safety checks need it: also tool, untitled and floating windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenWindow {
+    pub window: WindowInfo,
+    /// It belongs to this very program.
+    pub own: bool,
+    /// An ordinary window that takes the clicks inside its rectangle. `false` for floating
+    /// helpers and system layers, which may be invisible or let clicks through: what is behind
+    /// them is checked too.
+    pub solid: bool,
+}
+
 /// Primitive screen/input/window/clipboard operations.
 ///
 /// Higher-level behaviour (smooth mouse paths, chords, double clicks) lives in
@@ -64,6 +90,38 @@ pub trait Platform: Send + Sync {
     fn list_windows(&self) -> Result<Vec<WindowInfo>>;
     fn active_window(&self) -> Result<Option<WindowInfo>>;
     fn focus_window(&self, id: u64) -> Result<()>;
+
+    /// Every visible window from front to back, including untitled, tool and floating ones that
+    /// [`list_windows`](Platform::list_windows) leaves out. Must fail rather than return a list
+    /// that may be incomplete.
+    fn screen_windows(&self) -> Result<Vec<ScreenWindow>> {
+        Ok(self
+            .list_windows()?
+            .into_iter()
+            .map(|window| ScreenWindow {
+                window,
+                own: false,
+                solid: true,
+            })
+            .collect())
+    }
+
+    /// Whether [`control_at`](Platform::control_at) and
+    /// [`focused_control`](Platform::focused_control) work here. When `false`, the list of
+    /// controls ([`a11y_snapshot`](Platform::a11y_snapshot)) is used, if there is one.
+    fn reads_controls(&self) -> bool {
+        false
+    }
+    /// The control at a desktop point, read now. The nearest button, link or menu item around the
+    /// point wins over the plain text or picture inside it. `Ok(None)`: nothing is there.
+    /// `Err`: it could not be read (also when that took too long).
+    fn control_at(&self, _at: Point) -> Result<Option<ControlInfo>> {
+        Ok(None)
+    }
+    /// The control that has the keyboard focus, read now. `Ok(None)`: none is reported.
+    fn focused_control(&self) -> Result<Option<ControlInfo>> {
+        Ok(None)
+    }
 
     fn clipboard_get(&self) -> Result<String>;
     fn clipboard_set(&self, text: &str) -> Result<()>;

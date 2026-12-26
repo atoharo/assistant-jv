@@ -48,9 +48,19 @@ struct Live {
     models: Vec<ModelChoice>,
     speech: Download,
     busy_connections: Vec<String>,
+    /// `problem` is about the microphone, and goes away when listening works.
+    listening_problem: bool,
     update: Option<String>,
     /// When the last task ended, so the list goes back to "Ready" by itself.
     ended: Option<Instant>,
+}
+
+#[derive(Clone)]
+struct Slow {
+    microphone: Permission,
+    screen: Permission,
+    control: Permission,
+    activity: Vec<(String, String)>,
 }
 
 pub struct Engine {
@@ -79,6 +89,14 @@ pub struct Engine {
     background_on: AtomicBool,
     generation: AtomicU64,
     deleted: AtomicBool,
+    /// Who may speak next: a new task or Stop makes an older answer keep quiet.
+    turn: AtomicU64,
+    /// Permissions at the last try to listen.
+    tried: Mutex<Option<(Permission, Permission, Permission)>>,
+    /// Work that must end before the data is deleted.
+    work: Mutex<Vec<JoinHandle<()>>>,
+    /// Slow to read, so not read for every picture on the screen.
+    slow: Mutex<Option<(Instant, Slow)>>,
     /// A scripted stand-in for ChatGPT.
     #[cfg(test)]
     pretend: Mutex<Option<Arc<dyn veilrig_core::model::ModelProvider>>>,
@@ -106,7 +124,9 @@ impl Engine {
         };
         let settings = store::load(&dir);
         let mouth = Mouth::default();
-        let speaker = Arc::new(Speaker::new(Arc::new(mouth.clone()), SPOKEN_MAX));
+        let speaker = Arc::new(
+            Speaker::new(Arc::new(mouth.clone()), SPOKEN_MAX).with_clean(Arc::new(speech::plain)),
+        );
         let confirms = Arc::new(ConfirmBroker::new(Duration::from_secs(60)));
         let e = Arc::new_cyclic(|me| Self {
             me: me.clone(),
@@ -131,6 +151,10 @@ impl Engine {
             background_on: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             deleted: AtomicBool::new(false),
+            turn: AtomicU64::new(0),
+            tried: Mutex::new(None),
+            work: Mutex::new(vec![]),
+            slow: Mutex::new(None),
             #[cfg(test)]
             pretend: Mutex::new(None),
         });
@@ -138,9 +162,8 @@ impl Engine {
         e.confirms.on_change(move |p| {
             let Some(e) = weak.upgrade() else { return };
             if let Some(p) = p {
-                let (q, _) = asked(p);
                 // The microphone listens again as soon as the question has been said.
-                e.say(&q);
+                e.say(&asked(p).said);
             }
             e.changed();
         });
@@ -182,6 +205,36 @@ impl Engine {
         self.speaker.say(text);
     }
 
+    fn next_turn(&self) -> u64 {
+        self.turn.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn is_turn(&self, t: u64) -> bool {
+        self.turn.load(Ordering::SeqCst) == t
+    }
+
+    fn slow(&self) -> Slow {
+        let mut c = self.slow.lock().unwrap();
+        if let Some((at, s)) = c.as_ref()
+            && at.elapsed() < Duration::from_millis(1000)
+        {
+            return s.clone();
+        }
+        let s = Slow {
+            microphone: permissions::microphone(),
+            screen: permissions::screen(),
+            control: permissions::control(),
+            activity: self
+                .connect
+                .activity()
+                .into_iter()
+                .map(|a| (a.when(), a.text))
+                .collect(),
+        };
+        *c = Some((Instant::now(), s.clone()));
+        s
+    }
+
     fn say_next(&self, text: &str) {
         let _g = self.rt.enter();
         self.speaker.enqueue_text(text);
@@ -198,7 +251,7 @@ impl Engine {
     fn fail(&self, message: &str) {
         let known = problem_of(message);
         let text = match &known {
-            Some(p) => jv_chatgpt::plain(p).to_string(),
+            Some(p) => speech::problem_text(p, message),
             None => message.trim().chars().take(400).collect(),
         };
         self.edit(|l| {
@@ -224,8 +277,10 @@ impl Engine {
         if self.kill.lock().unwrap().is_none() {
             let me = self.me.clone();
             // Escape twice stops everything, also while another app is in front.
-            match watch::spawn(move |_| {
-                if let Some(e) = me.upgrade() {
+            match watch::spawn(move |t| {
+                if t == watch::Trigger::DoubleEscape
+                    && let Some(e) = me.upgrade()
+                {
                     e.stop_all();
                 }
             }) {
@@ -271,6 +326,7 @@ impl Engine {
 
     async fn greet(&self, aloud: bool) {
         let s = self.settings();
+        let turn = self.next_turn();
         let hello = words::greeting(permissions::local_hour(), &s.user_name);
         self.edit(|l| {
             l.line = hello.clone();
@@ -280,6 +336,9 @@ impl Engine {
             self.say(&hello);
         }
         let b = self.briefing().await;
+        if !self.is_turn(turn) {
+            return;
+        }
         // The greeting has been said already.
         let rest = b
             .strip_prefix(hello.as_str())
@@ -312,6 +371,9 @@ impl Engine {
             Ok(b) => b,
             Err(_) => return "I could not reach your connected apps in time.".into(),
         };
+        if self.deleted.load(Ordering::SeqCst) {
+            return String::new();
+        }
         self.edit(|l| {
             l.today = b
                 .items
@@ -341,8 +403,18 @@ impl Engine {
                 e.edit(|l| l.update = Some(v));
             }
             let mut refresh = Instant::now();
+            let mut round = 0u32;
             loop {
-                tokio::time::sleep(Duration::from_secs(20)).await;
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                if let Some(e) = me.upgrade()
+                    && e.generation.load(Ordering::SeqCst) == gen_now
+                {
+                    e.listen_when_possible();
+                }
+                round += 1;
+                if !round.is_multiple_of(5) {
+                    continue;
+                }
                 let Some(e) = me.upgrade() else { return };
                 if e.generation.load(Ordering::SeqCst) != gen_now || !e.agreed() {
                     return;
@@ -439,7 +511,10 @@ impl Engine {
                     me.restart_listening();
                 }
                 Err(e) => me.edit(|l| {
-                    l.account = Some(Account::Failed(jv_chatgpt::plain(&e.problem()).into()))
+                    l.account = Some(Account::Failed(speech::problem_text(
+                        &e.problem(),
+                        &e.to_string(),
+                    )))
                 }),
             }
         }));
@@ -483,10 +558,11 @@ impl Engine {
 
     /// Escape twice, the Stop button, or "stop".
     fn stop_all(&self) {
+        self.next_turn();
         self.quiet();
         self.confirms.resolve(false);
-        let was = self.current.lock().unwrap().clone();
-        if let Some(s) = was.filter(|s| !s.state().is_terminal()) {
+        self.edit(|l| l.thinking = false);
+        if let Some(s) = self.live_session() {
             s.stop("stopped by the person");
             self.edit(|l| {
                 l.line = "Stopped.".into();
@@ -498,11 +574,7 @@ impl Engine {
     }
 
     fn is_running(&self) -> bool {
-        self.current
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|s| !s.state().is_terminal())
+        self.live_session().is_some()
     }
 
     fn mode(&self, l: &Live) -> Mode {
@@ -529,16 +601,37 @@ impl Engine {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.background_on.store(false, Ordering::SeqCst);
         self.deleted.store(true, Ordering::SeqCst);
+        if let Some(t) = self.signing_in.lock().unwrap().take() {
+            t.abort();
+        }
+        let work: Vec<_> = self.work.lock().unwrap().drain(..).collect();
         let me = self.arc();
         self.rt.spawn(async move {
+            for w in work {
+                w.abort();
+                let _ = w.await;
+            }
+            me.downloading.store(false, Ordering::SeqCst);
+            // First what matters most: the agreement, the settings and the sign-in.
+            let _ = std::fs::remove_file(me.dir.join("settings.json"));
+            me.gpt.use_another_account().await;
+            me.connect.forget_everything().await;
             me.mouth.set(None);
-            let _ = tokio::time::timeout(Duration::from_secs(8), me.gpt.sign_out()).await;
-            let _ = me.connect.delete_all();
-            let gone = std::fs::remove_dir_all(&me.dir);
+            // Windows keeps files that are still in use; they are let go within moments.
+            let mut gone = store::empty_dir(&me.dir);
+            for _ in 0..20 {
+                if gone.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                gone = store::empty_dir(&me.dir);
+            }
             *me.settings.lock().unwrap() = Settings::default();
             me.greeted.store(false, Ordering::SeqCst);
+            *me.slow.lock().unwrap() = None;
             *me.live.lock().unwrap() = Live::default();
             let _ = store::private_dir(&me.dir);
+            me.connect.start_again();
             me.deleted.store(false, Ordering::SeqCst);
             if gone.is_err() {
                 me.fail(&format!(
@@ -552,18 +645,24 @@ impl Engine {
 }
 
 /// The question to ask for a pending confirmation, and the yes button.
-fn asked(p: &veilrig_core::confirm::PendingConfirm) -> (String, String) {
+fn asked(p: &veilrig_core::confirm::PendingConfirm) -> words::Asked {
     if p.action == "extra_tool" {
         // Built by jv-connect from the tool's name and arguments; already a plain question.
-        return (p.reason.clone(), "Yes, go ahead".into());
+        return words::Asked {
+            shown: p.reason.clone(),
+            said: p.reason.clone(),
+            yes: "Yes, go ahead".into(),
+        };
     }
-    words::question(&p.reason)
+    words::question(p)
 }
 
 impl Backend for Engine {
     fn view(&self) -> View {
         let settings = self.settings();
         let running = self.is_running();
+        let slow = self.slow();
+        let speech_bytes = self.speech_bytes();
         let l = self.live.lock().unwrap();
         let mode = self.mode(&l);
         let level = match mode {
@@ -589,8 +688,11 @@ impl Backend for Engine {
             },
             today: l.today.clone(),
             question: self.confirms.pending().map(|p| {
-                let (text, yes) = asked(&p);
-                Question { text, yes }
+                let a = asked(&p);
+                Question {
+                    text: a.shown,
+                    yes: a.yes,
+                }
             }),
             problem: l.problem.clone(),
             usage_limit: l.usage_limit,
@@ -598,11 +700,11 @@ impl Backend for Engine {
             running,
             account: l.account.clone().unwrap_or_default(),
             models: l.models.clone(),
-            microphone: permissions::microphone(),
-            screen: permissions::screen(),
-            control: permissions::control(),
+            microphone: slow.microphone,
+            screen: slow.screen,
+            control: slow.control,
             speech: l.speech.clone(),
-            speech_bytes: self.speech_bytes(),
+            speech_bytes,
             connections: if settings.terms_accepted == TERMS_VERSION {
                 self.connect
                     .connections()
@@ -620,12 +722,7 @@ impl Backend for Engine {
                 vec![]
             },
             update: l.update.clone(),
-            activity: self
-                .connect
-                .activity()
-                .into_iter()
-                .map(|a| (a.when(), a.text))
-                .collect(),
+            activity: slow.activity,
             memories: self
                 .connect
                 .memories()
@@ -750,6 +847,7 @@ impl Backend for Engine {
                 if let Err(e) = self.connect.clear_activity() {
                     self.fail(&e.to_string());
                 }
+                *self.slow.lock().unwrap() = None;
                 self.changed();
             }
             Action::DeleteMyData => self.delete_my_data(),
@@ -1030,15 +1128,27 @@ mod tests {
         // Stop in the middle.
         *e.pretend.lock().unwrap() = Some(Arc::new(
             veilrig_models::mock::MockProvider::from_json(
-                r#"[{"tool_calls": [{"name": "wait", "input": {"ms": 9000}}]}, {"text": "Finished."}]"#,
+                r#"[{"tool_calls": [{"name": "wait", "input": {"ms": 9000}}]}, {"tool_calls": [{"name": "wait", "input": {"ms": 9000}}]}, {"tool_calls": [{"name": "wait", "input": {"ms": 9000}}]}, {"tool_calls": [{"name": "wait", "input": {"ms": 9000}}]}, {"text": "Finished."}]"#,
             )
             .unwrap(),
         ));
         e.act(Action::Ask("wait for it please".into()));
         wait("running", &|v| v.running);
         std::thread::sleep(Duration::from_millis(400));
+        // "JV, wait", then "JV, continue", then "JV, stop", for a task that was typed.
+        e.heard(veilrig_voice::VoiceEvent::Command(
+            veilrig_voice::VoiceCommand::Pause,
+        ));
+        let v = wait("paused", &|v| v.line == "Paused.");
+        assert!(v.running && v.mode != Mode::Thinking, "{:?}", v.mode);
+        e.heard(veilrig_voice::VoiceEvent::Command(
+            veilrig_voice::VoiceCommand::Resume,
+        ));
+        wait("resumed", &|v| v.line != "Paused.");
         let t = Instant::now();
-        e.act(Action::Stop);
+        e.heard(veilrig_voice::VoiceEvent::Command(
+            veilrig_voice::VoiceCommand::Stop,
+        ));
         wait("stopped", &|v| !v.running && v.line == "Stopped.");
         assert!(t.elapsed() < Duration::from_secs(1));
     }

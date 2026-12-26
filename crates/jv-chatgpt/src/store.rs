@@ -113,8 +113,11 @@ pub fn load(dir: &Path) -> std::io::Result<Option<Saved>> {
     }
 }
 
-pub fn save(dir: &Path, saved: &Saved) -> std::io::Result<()> {
-    write_atomic(&dir.join(ACCOUNT), &serde_json::to_vec(saved)?)
+/// Makes the folder again when it was deleted.
+pub fn save(dir: &Path, saved: &Saved) -> Result<()> {
+    prepare(dir)?;
+    write_atomic(&dir.join(ACCOUNT), &serde_json::to_vec(saved)?)?;
+    Ok(())
 }
 
 pub fn delete(dir: &Path) -> std::io::Result<()> {

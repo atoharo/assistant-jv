@@ -9,10 +9,10 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use veilrig_agent::{Agent, Session, StartOptions};
 use veilrig_core::config::{BargeIn, Config, ProviderKind, SttKind};
-use veilrig_core::event::Event;
+use veilrig_core::event::{Event, SessionState};
 use veilrig_core::model::ModelProvider;
 use veilrig_core::tools::DEFAULT_SYSTEM_PROMPT;
-use veilrig_voice::{VoiceController, VoiceEvent, mic::Mic, pack};
+use veilrig_voice::{VoiceCommand, VoiceController, VoiceEvent, mic::Mic, pack};
 
 pub struct Listening {
     task: JoinHandle<()>,
@@ -79,14 +79,19 @@ impl Engine {
             .with_extra_tools(self.connect.tools()))
     }
 
+    /// The task that is under way, whoever started it.
+    pub(super) fn live_session(&self) -> Option<Session> {
+        let c = self.current.lock().unwrap().clone();
+        c.filter(|s| !s.state().is_terminal())
+    }
+
     /// Something asked by typing (or by one of the examples).
     pub(super) fn request(&self, text: String) {
         let text: String = text.trim().chars().take(4000).collect();
         if text.is_empty() {
             return;
         }
-        let live = self.current.lock().unwrap().clone();
-        if let Some(s) = live.filter(|s| !s.state().is_terminal()) {
+        if let Some(s) = self.live_session() {
             s.send_message(text);
             return;
         }
@@ -114,6 +119,7 @@ impl Engine {
             return false;
         }
         let me = self.arc();
+        let turn = self.next_turn();
         self.edit(|l| {
             l.thinking = true;
             l.line = "Your day.".into();
@@ -122,6 +128,9 @@ impl Engine {
         });
         self.rt.spawn(async move {
             let b = me.briefing().await;
+            if !me.is_turn(turn) {
+                return;
+            }
             me.edit(|l| {
                 l.thinking = false;
                 l.sub = b.clone();
@@ -134,6 +143,7 @@ impl Engine {
     /// Show and speak what a task does. `announce` is false when the microphone loop already
     /// speaks the answer.
     pub(super) fn follow(&self, session: &Session, announce: bool) {
+        self.next_turn();
         *self.current.lock().unwrap() = Some(session.clone());
         if announce {
             let _g = self.rt.enter();
@@ -181,7 +191,24 @@ impl Engine {
     /// Returns true when the task has ended.
     fn event(&self, e: &Event, last_said: &mut String) -> bool {
         match e {
-            Event::State { state } => return state.is_terminal(),
+            Event::State { state } => {
+                match state {
+                    SessionState::Paused => self.edit(|l| {
+                        l.thinking = false;
+                        l.line = "Paused.".into();
+                        l.sub = "Say continue, or type what to do.".into();
+                    }),
+                    SessionState::Running => self.edit(|l| {
+                        if l.line == "Paused." {
+                            l.line = "Right away.".into();
+                            l.sub = String::new();
+                        }
+                        l.thinking = true;
+                    }),
+                    _ => {}
+                }
+                return state.is_terminal();
+            }
             Event::UserMessage { text } => self.edit(|l| {
                 l.sub = short(text, 160);
                 l.thinking = true;
@@ -351,12 +378,17 @@ impl Engine {
             return;
         }
         self.close_microphone();
+        *self.tried.lock().unwrap() = Some(permissions::all());
+        // Still being downloaded: listening starts by itself when it is there.
+        if !pack::installed(&self.speech_dir().join("hearing")) {
+            return;
+        }
         if permissions::microphone() == Permission::Missing {
-            return self.fail("I cannot hear you: the microphone is not allowed. Allow it for Assistant JV in your system settings.");
+            return self.cannot_listen("I cannot hear you: the microphone is not allowed. Allow it for Assistant JV in your system settings.");
         }
         let agent = match self.agent() {
             Ok(a) => a,
-            Err(e) => return self.fail(&e),
+            Err(e) => return self.cannot_listen(&e),
         };
         let cfg = self.config().voice;
         let stt = {
@@ -364,10 +396,12 @@ impl Engine {
             match tokio::task::spawn_blocking(move || veilrig_voice::build_stt(&cfg)).await {
                 Ok(Ok(s)) => s,
                 Ok(Err(e)) => {
-                    return self.fail(&format!("The speech files could not be loaded: {e}"));
+                    return self
+                        .cannot_listen(&format!("The speech files could not be loaded: {e}"));
                 }
                 Err(_) => {
-                    return self.fail("The speech files could not be loaded. Restart the app.");
+                    return self
+                        .cannot_listen("The speech files could not be loaded. Restart the app.");
                 }
             }
         };
@@ -377,16 +411,27 @@ impl Engine {
         let (mic, audio) = match Mic::start(None) {
             Ok(m) => m,
             Err(e) => {
-                return self.fail(&format!(
+                return self.cannot_listen(&format!(
                     "I cannot use the microphone: {e}. Check that one is connected."
                 ));
             }
         };
-        let (hook, mine) = (self.me.clone(), self.me.clone());
+        let (hook, mine, busy) = (self.me.clone(), self.me.clone(), self.me.clone());
         let controller = VoiceController::new(agent, stt, cfg)
             .with_speaker(self.speaker.clone())
             .with_confirms(self.confirms.clone())
-            .on_request(move |t| mine.upgrade().is_some_and(|e| e.handled_here(t)))
+            .busy_when(move || busy.upgrade().is_some_and(|e| e.is_running()))
+            .voice_may_approve(|p| !words::needs_button(p))
+            .on_request(move |t| {
+                mine.upgrade().is_some_and(|e| {
+                    // One task at a time: words said meanwhile belong to the one under way.
+                    if let Some(s) = e.live_session() {
+                        s.send_message(t.to_string());
+                        return true;
+                    }
+                    e.handled_here(t)
+                })
+            })
             .on_session(move |s| {
                 if let Some(e) = hook.upgrade() {
                     e.follow(s, false);
@@ -404,13 +449,47 @@ impl Engine {
             controller.run(audio, tx).await;
         });
         *self.listening.lock().unwrap() = Some(Listening { task, events, mic });
+        self.edit(|l| {
+            if l.listening_problem {
+                l.problem = None;
+                l.listening_problem = false;
+            }
+        });
         if !current() {
             self.close_microphone();
         }
         self.changed();
     }
 
-    fn heard(&self, e: VoiceEvent) {
+    fn cannot_listen(&self, why: &str) {
+        self.fail(why);
+        self.edit(|l| l.listening_problem = true);
+    }
+
+    /// Try again when something changed since the last try (a permission, a microphone).
+    pub(super) fn listen_when_possible(&self) {
+        if self.listening.lock().unwrap().is_some()
+            || !self.settings().setup_done
+            || self.live.lock().unwrap().muted
+        {
+            return;
+        }
+        let now = permissions::all();
+        let changed = self
+            .tried
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|t| *t != now);
+        let no_microphone = self.live.lock().unwrap().listening_problem
+            && permissions::microphone() == Permission::Allowed
+            && veilrig_voice::mic::native_input_name().is_some();
+        if changed || no_microphone {
+            self.restart_listening();
+        }
+    }
+
+    pub(super) fn heard(&self, e: VoiceEvent) {
         match e {
             VoiceEvent::SpeechStart => {}
             VoiceEvent::Called => {
@@ -427,10 +506,34 @@ impl Engine {
                 l.sub = short(&format!("\"{t}\""), 160);
             }),
             VoiceEvent::Command(c) => {
-                if c == veilrig_voice::VoiceCommand::Stop {
-                    self.quiet();
+                match c {
+                    VoiceCommand::Stop => self.stop_all(),
+                    VoiceCommand::Pause => {
+                        if let Some(s) = self.live_session() {
+                            s.pause();
+                        }
+                    }
+                    VoiceCommand::Resume => {
+                        if let Some(s) = self.live_session() {
+                            s.resume();
+                        }
+                    }
                 }
                 self.edit(|l| l.hearing = false);
+            }
+            VoiceEvent::Listening { follow_up } => self.edit(|l| {
+                l.hearing = follow_up;
+                if !follow_up && l.sub == "I am listening." {
+                    l.line.clear();
+                    l.sub.clear();
+                }
+            }),
+            VoiceEvent::NeedsName => self.say(&format!(
+                "Please say it with my name. For example: {}, yes.",
+                self.settings().assistant_name
+            )),
+            VoiceEvent::NeedsButton => {
+                self.say("For this one, please press the button on the screen.")
             }
             VoiceEvent::Error(e) => {
                 self.edit(|l| l.hearing = false);
@@ -453,7 +556,8 @@ impl Engine {
         }
         let dir = self.speech_dir();
         let ready = jv_speak::pack_status(&dir) == jv_speak::PackStatus::Ready
-            && pack::installed(&dir.join("hearing"));
+            && pack::status(pack::recommended(), &dir.join("hearing"))
+                == veilrig_voice::models::Status::Installed;
         self.edit(|l| {
             l.speech = if ready {
                 Download::Ready
@@ -476,7 +580,7 @@ impl Engine {
                 label: "Starting".into(),
             }
         });
-        self.rt.spawn(async move {
+        let work = self.rt.spawn(async move {
             let dir = me.speech_dir();
             let show = |done: u64, label: &str| {
                 me.edit(|l| {
@@ -510,6 +614,7 @@ impl Engine {
                 Err(e) => me.edit(|l| l.speech = Download::Failed(short(&e.to_string(), 300))),
             }
         });
+        self.work.lock().unwrap().push(work);
     }
 
     // ---- connections ----

@@ -544,6 +544,22 @@ pub fn parse_confirm_answer(text: &str, approve: &[String], deny: &[String]) -> 
         .then_some(true)
 }
 
+/// Is this yes more than one bare word that anyone in the room, or a video, might say? True for a
+/// yes together with what is to be done: "yes, send it", "yes go ahead", "oo, ipadala mo".
+/// Only meaningful for a text [`parse_confirm_answer`] took as yes.
+pub fn is_full_yes(text: &str) -> bool {
+    const YES: &[&str] = &[
+        "yes", "yeah", "yep", "yup", "ok", "okay", "sure", "oo", "opo", "sige",
+    ];
+    const ACTION: &[&str] = &[
+        "send", "isend", "ahead", "do", "proceed", "allow", "approve", "confirm", "ipadala",
+        "padala", "ituloy", "tuloy", "gawin",
+    ];
+    let t = normalize(text);
+    let mut words = t.split(' ').skip_while(|w| matches!(*w, "please" | "po"));
+    words.next().is_some_and(|w| YES.contains(&w)) && words.any(|w| ACTION.contains(&w))
+}
+
 /// How much of `heard` is covered by `spoken`: the fraction of the distinct words of `heard` that
 /// also occur in `spoken` (0.0 to 1.0). Used to recognise the agent's own voice coming back
 /// through the microphone. Utterances of fewer than three words are never judged (returns 0.0):
@@ -1005,5 +1021,40 @@ mod tests {
         assert!(is_piece_of("say stop", "To interrupt me, say stop."));
         assert!(!is_piece_of("top", "To interrupt me, say stop."));
         assert!(!is_piece_of("", "anything"));
+    }
+
+    #[test]
+    fn a_full_yes_names_what_to_do() {
+        for t in [
+            "yes, send it",
+            "Yes, go ahead.",
+            "yes go ahead and send it",
+            "oo, ipadala mo",
+            "Sige, ituloy mo na.",
+            "okay, do it",
+            "Opo, i-send mo na.",
+        ] {
+            assert_eq!(parse_confirm_answer(t, &[], &[]), Some(true), "{t}");
+            assert!(is_full_yes(t), "{t}");
+        }
+        for t in [
+            "yes",
+            "okay",
+            "sure",
+            "go",
+            "go ahead",
+            "send it",
+            "sige",
+            "sige na",
+            "oo",
+            "oo sige",
+            "pwede",
+            "yes please",
+            "yes yes",
+            "ipadala mo na",
+        ] {
+            assert_eq!(parse_confirm_answer(t, &[], &[]), Some(true), "{t}");
+            assert!(!is_full_yes(t), "{t}");
+        }
     }
 }

@@ -17,7 +17,7 @@ use veilrig_core::executor::Confirmer;
 use veilrig_core::mock::MockPlatform;
 use veilrig_models::MockProvider;
 use veilrig_models::mock::{ScriptedCall, Turn};
-use veilrig_voice::{Speaker, VoiceController, VoiceEvent};
+use veilrig_voice::{MockTts, Speaker, VoiceController, VoiceEvent};
 
 /// Says the next line of its script for every utterance; short clips get the quick line.
 struct Script {
@@ -415,8 +415,10 @@ async fn the_good_model_may_misspell_a_name_the_quick_look_heard() {
 
 // ---- answering a question ---------------------------------------------------------------------
 
-/// Ask, say `text`, and return the answer that was given (if any) with the events.
-async fn asked(text: &'static str) -> (Option<bool>, Outcome) {
+type Setup = Box<dyn FnOnce(VoiceController) -> VoiceController>;
+
+/// Ask, say the lines, and return the answer that was given (if any) with the events.
+async fn asked_with(lines: &[&'static str], setup: Setup) -> (Option<bool>, Outcome) {
     let b = Arc::new(ConfirmBroker::new(Duration::from_secs(20)));
     let (tx, rx) = std::sync::mpsc::channel();
     let b2 = b.clone();
@@ -427,25 +429,59 @@ async fn asked(text: &'static str) -> (Option<bool>, Outcome) {
         std::thread::sleep(Duration::from_millis(5));
     }
     let (ag, _) = agent(1);
-    let c = VoiceController::new(ag, Script::same(&[text]), cfg()).with_confirms(b.clone());
-    let o = run(c, vec![(say(900), 0)]).await;
+    let c = VoiceController::new(ag, Script::same(lines), cfg()).with_confirms(b.clone());
+    let o = run(setup(c), lines.iter().map(|_| (say(900), 60)).collect()).await;
     let answer = rx.recv_timeout(Duration::from_millis(300)).ok();
     b.resolve(false);
     (answer, o)
 }
+async fn asked(text: &'static str) -> (Option<bool>, Outcome) {
+    asked_with(&[text], Box::new(|c| c)).await
+}
 
 #[tokio::test(flavor = "multi_thread")]
-async fn yes_and_no_need_no_name_and_nothing_else_answers() {
-    for t in ["Oo, sige.", "Ipadala mo na.", "Yes.", "JV, go ahead."] {
+async fn a_yes_needs_the_name_or_the_whole_phrase_and_a_no_needs_nothing() {
+    for t in [
+        "JV, yes.",
+        "Yes, JV.",
+        "Oo, JV.",
+        "JV, go ahead.",
+        "Yes, send it.",
+        "Yes, go ahead.",
+        "Oo, ipadala mo.",
+        "Sige, ituloy mo.",
+    ] {
         let (a, o) = asked(t).await;
-        assert_eq!(a, Some(true), "{t}");
+        assert_eq!(a, Some(true), "{t}: {:?}", o.events);
         assert!(
             o.events.contains(&VoiceEvent::Answered(true)) && o.session.is_none(),
             "{t}"
         );
     }
-    for t in ["Huwag.", "not yet", "Mamaya na.", "JV, no."] {
+    for t in [
+        "Huwag.",
+        "not yet",
+        "Mamaya na.",
+        "JV, no.",
+        "Hindi.",
+        "No.",
+    ] {
         assert_eq!(asked(t).await.0, Some(false), "{t}");
+    }
+    for t in ["stop", "Cancel.", "tama na"] {
+        let (a, o) = asked(t).await;
+        assert_eq!(a, Some(false), "{t}");
+        assert!(
+            o.events.contains(&VoiceEvent::Command(VoiceCommand::Stop)),
+            "{t}"
+        );
+    }
+    for t in [
+        "yes", "Okay.", "sure", "go", "sige", "Oo.", "pwede", "go ahead", "send it",
+    ] {
+        let (a, o) = asked(t).await;
+        assert_eq!(a, None, "{t}");
+        assert_eq!(o.told(), [&VoiceEvent::NeedsName], "{t}");
     }
     for t in [
         "oo pero teka",
@@ -457,6 +493,38 @@ async fn yes_and_no_need_no_name_and_nothing_else_answers() {
         assert_eq!(a, None, "{t}");
         assert!(o.session.is_none(), "{t}: and it is not a task either");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_name_is_asked_for_once_per_question() {
+    let (a, o) = asked_with(&["yes", "okay", "JV, yes"], Box::new(|c| c)).await;
+    assert_eq!(a, Some(true));
+    let want = [
+        VoiceEvent::NeedsName,
+        VoiceEvent::Ignored(String::new()),
+        VoiceEvent::Answered(true),
+    ];
+    assert_eq!(o.told(), want.iter().collect::<Vec<_>>());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn some_questions_only_take_the_button_for_a_yes() {
+    let guarded =
+        || -> Setup { Box::new(|c| c.voice_may_approve(|q| !q.reason.contains("sends"))) };
+    let (a, o) = asked_with(&["JV, yes, send it"], guarded()).await;
+    assert_eq!((a, o.told()), (None, vec![&VoiceEvent::NeedsButton]));
+    assert_eq!(asked_with(&["no"], guarded()).await.0, Some(false));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn his_own_voice_never_approves() {
+    // The question's own words come back through the microphone after he has finished.
+    let sp = Arc::new(Speaker::new(Arc::new(MockTts::default()), 500));
+    sp.say("Shall I send it? Say yes, send it.");
+    let s2 = sp.clone();
+    let (a, o) = asked_with(&["Yes, send it."], Box::new(move |c| c.with_speaker(s2))).await;
+    assert_eq!(a, None, "{:?}", o.events);
+    assert!(o.events.contains(&VoiceEvent::Echo(String::new())));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -560,6 +628,121 @@ async fn he_can_be_stopped_although_his_own_voice_never_pauses() {
     let o = run(c, vec![(audio, 100)]).await;
     assert!(o.events.contains(&VoiceEvent::BargeIn), "{:?}", o.events);
     assert!(!speaker.is_speaking());
+}
+
+/// Speaks for 100 ms, long enough for the loop to notice.
+struct Brief;
+#[async_trait::async_trait]
+impl Tts for Brief {
+    fn name(&self) -> &str {
+        "brief"
+    }
+    async fn speak(&self, _: &str) -> veilrig_core::Result<()> {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reminder_opens_no_window_but_a_question_does() {
+    for (line, heard, taken) in [
+        ("Which one do you want?", "the blue one", true),
+        ("Your meeting starts in ten minutes.", "the blue one", false),
+        (
+            "Your meeting starts in ten minutes.",
+            "open the window",
+            false,
+        ),
+    ] {
+        let speaker = Arc::new(Speaker::new(Arc::new(Brief), 500));
+        let (ag, _) = agent(1);
+        let c =
+            VoiceController::new(ag, Script::same(&[heard]), cfg()).with_speaker(speaker.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            speaker.say(line);
+        });
+        let o = run(c, vec![(silence(100), 500), (say(900), 0)]).await;
+        assert_eq!(
+            !o.requests().is_empty(),
+            taken,
+            "{line} / {heard}: {:?}",
+            o.events
+        );
+        assert_eq!(
+            o.events
+                .contains(&VoiceEvent::Listening { follow_up: true }),
+            taken,
+            "{line}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_an_answer_only_something_like_a_request_is_a_follow_up() {
+    for (heard, taken) in [
+        ("what about tomorrow", true),
+        ("buksan mo ang mail", true),
+        ("the soup is ready", false),
+        ("umuulan na sa labas", false),
+    ] {
+        let (ag, _) = agent(2);
+        let stt = Script::same(&["JV, find the report", heard]);
+        let c = VoiceController::new(ag, stt, cfg()).on_request(|_| true);
+        let o = run(c, vec![(say(900), 200), (say(900), 0)]).await;
+        assert_eq!(o.requests().len() == 2, taken, "{heard}: {:?}", o.events);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_window_closes_by_itself_even_without_sound() {
+    let (ag, _) = agent(1);
+    let c = VoiceController::new(
+        ag,
+        Script::same(&["JV"]),
+        VoiceConfig {
+            follow_up_secs: 1,
+            ..cfg()
+        },
+    );
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (etx, mut erx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(async move { c.run(rx, etx).await });
+    for c in say(700).chunks(320) {
+        tx.send(c.to_vec()).unwrap();
+    }
+    let mut windows = vec![];
+    while windows.len() < 3 {
+        let e = tokio::time::timeout(Duration::from_secs(5), erx.recv()).await;
+        if let VoiceEvent::Listening { follow_up } = e.expect("no event").unwrap() {
+            windows.push(follow_up);
+        }
+    }
+    assert_eq!(windows, [false, true, false]);
+    drop(tx);
+    let _ = task.await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_from_elsewhere_can_be_stopped_and_gets_the_requests() {
+    let (ag, provider) = agent(1);
+    let got = Arc::new(Mutex::new(vec![]));
+    let g = got.clone();
+    let stt = Script::same(&["stop", "JV, use the other file", "let us eat"]);
+    let c = VoiceController::new(ag, stt, cfg())
+        .busy_when(|| true)
+        .on_request(move |r| {
+            g.lock().unwrap().push(r.to_string());
+            true
+        });
+    let o = run(c, vec![(say(700), 60), (say(900), 60), (say(900), 0)]).await;
+    assert!(
+        o.events.contains(&VoiceEvent::Command(VoiceCommand::Stop)),
+        "{:?}",
+        o.events
+    );
+    assert_eq!(*got.lock().unwrap(), ["use the other file"]);
+    assert!(o.session.is_none() && provider.requests().is_empty());
 }
 
 // ---- trouble ----------------------------------------------------------------------------------

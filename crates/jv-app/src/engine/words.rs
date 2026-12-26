@@ -1,6 +1,7 @@
 //! What the assistant shows and says about what it is doing, in plain words.
 
 use veilrig_core::action::{Action, WindowOp};
+use veilrig_core::confirm::PendingConfirm;
 
 /// One line for the list on the main screen and the activity page. Never contains what was typed
 /// or copied: that can be private.
@@ -74,37 +75,106 @@ fn sentence(name: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Turn the engine's reason ("this presses the button \"Send\"") into the question he asks and the
-/// label of the yes button.
-pub fn question(reason: &str) -> (String, String) {
+/// What a risky step is about. Money first: a "buy and send" button is about money.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Risk {
+    Money,
+    Delete,
+    Command,
+    Close,
+    Send,
+    Other,
+}
+
+fn risk(reason: &str) -> Risk {
     let r = reason.to_lowercase();
-    let has = |w: &[&str]| w.iter().any(|x| r.contains(x));
-    let (q, yes) = if has(&["send", "ipadala"]) {
-        ("This will send it. Shall I send it?", "Yes, send it")
-    } else if has(&["delete", "remove", "trash", "burahin", "erase"]) {
-        (
-            "This will delete something. Shall I go ahead?",
-            "Yes, delete it",
-        )
-    } else if has(&["pay", "buy", "purchase", "order", "checkout", "transfer"]) {
-        ("This involves money. Shall I go ahead?", "Yes, go ahead")
-    } else if has(&["submit", "publish", "post", "share"]) {
-        (
-            "This will submit or publish it. Shall I go ahead?",
-            "Yes, go ahead",
-        )
+    let words: Vec<&str> = r.split(|c: char| !c.is_alphanumeric()).collect();
+    let has = |list: &[&str]| words.iter().any(|w| list.contains(w));
+    if has(&[
+        "pay",
+        "money",
+        "buy",
+        "purchase",
+        "order",
+        "checkout",
+        "transfer",
+        "donate",
+        "withdraw",
+        "deposit",
+        "subscribe",
+        "bayaran",
+        "magbayad",
+        "bilhin",
+        "bumili",
+        "umorder",
+    ]) {
+        Risk::Money
+    } else if has(&[
+        "delete",
+        "deletes",
+        "remove",
+        "trash",
+        "erase",
+        "burahin",
+        "tanggalin",
+        "alisin",
+    ]) {
+        Risk::Delete
     } else if has(&["command", "shell", "terminal"]) {
-        (
-            "This will run a command on your computer. Shall I go ahead?",
-            "Yes, run it",
-        )
+        Risk::Command
+    } else if has(&["close", "closes", "quit", "quits"]) {
+        Risk::Close
+    } else if has(&[
+        "send", "sends", "reply", "forward", "submit", "publish", "post", "share", "ipadala",
+        "isend", "isumite",
+    ]) {
+        Risk::Send
     } else {
-        (
-            "I need your permission for this step. Shall I go ahead?",
-            "Yes, go ahead",
-        )
+        Risk::Other
+    }
+}
+
+/// Money and deleting need the button on the screen: anybody in the room can say yes.
+pub fn needs_button(p: &PendingConfirm) -> bool {
+    matches!(
+        risk(p.reason.lines().next().unwrap_or_default()),
+        Risk::Money | Risk::Delete
+    )
+}
+
+/// What is shown, what is said, and the yes button.
+pub struct Asked {
+    pub shown: String,
+    pub said: String,
+    pub yes: String,
+}
+
+/// The question he asks, always with the engine's own reason in it. Text that would be typed
+/// follows on its own lines: it is shown in full, but not read aloud.
+pub fn question(p: &PendingConfirm) -> Asked {
+    let (head, text) = match p.reason.trim().split_once('\n') {
+        Some((h, t)) => (h, Some(t.trim())),
+        None => (p.reason.trim(), None),
     };
-    (q.into(), yes.into())
+    let mut why = sentence(head);
+    if !why.ends_with(['.', '?', '!']) {
+        why.push('.');
+    }
+    let (ask, yes) = match risk(head) {
+        Risk::Money if why.contains("cost money") => ("Shall I go ahead?", "Yes, go ahead"),
+        Risk::Money => ("This may cost money. Shall I go ahead?", "Yes, go ahead"),
+        Risk::Delete => ("Shall I delete it?", "Yes, delete it"),
+        Risk::Command => ("Shall I run it?", "Yes, run it"),
+        Risk::Close => ("Shall I close it?", "Yes, close it"),
+        Risk::Send => ("Shall I send it?", "Yes, send it"),
+        Risk::Other => ("Shall I go ahead?", "Yes, go ahead"),
+    };
+    let said = format!("{why} {ask}");
+    Asked {
+        shown: text.map_or_else(|| said.clone(), |t| format!("{said}\n{t}")),
+        said,
+        yes: yes.into(),
+    }
 }
 
 pub fn greeting(hour: u32, user: &str) -> String {
@@ -168,16 +238,27 @@ mod tests {
         assert_eq!(host(""), "the page");
     }
 
+    fn waiting(reason: &str) -> PendingConfirm {
+        PendingConfirm {
+            id: 1,
+            action: "click".into(),
+            reason: reason.into(),
+        }
+    }
+
     #[test]
     fn questions_name_what_happens() {
+        let q = |r: &str| question(&waiting(r)).said;
         assert_eq!(
-            question("this presses the button \"Send\"").1,
-            "Yes, send it"
+            q("this presses the button \"Send\""),
+            "This presses the button \"Send\". Shall I send it?"
         );
-        assert_eq!(
-            question("this presses the button \"Delete\"").1,
-            "Yes, delete it"
-        );
-        assert!(question("something else").0.contains("permission"));
+        assert!(q("this presses the button \"Buy now, we send today\"").contains("cost money"));
+        assert!(q("this presses the button \"Delete\"").contains("delete it?"));
+        assert!(!q("this presses the button \"Border\"").contains("money"));
+        let long = question(&waiting("type this in Terminal?\nls -la"));
+        assert!(long.shown.ends_with("\nls -la") && !long.said.contains("ls -la"));
+        assert!(needs_button(&waiting("this presses the button \"Pay\"")));
+        assert!(!needs_button(&waiting("this presses the button \"Send\"")));
     }
 }

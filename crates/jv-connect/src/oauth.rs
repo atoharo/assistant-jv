@@ -30,7 +30,7 @@ pub struct Tokens {
     auth_method: String,
     token_endpoint: String,
     #[serde(default)]
-    revocation_endpoint: Option<String>,
+    pub revocation_endpoint: Option<String>,
     resource: String,
     pub access: String,
     #[serde(default)]

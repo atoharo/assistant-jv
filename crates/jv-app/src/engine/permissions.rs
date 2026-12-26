@@ -89,3 +89,8 @@ pub fn ask_control() {
         open_pane(CONTROL_PANE);
     }
 }
+
+/// Everything listening depends on, to notice a change.
+pub fn all() -> (Permission, Permission, Permission) {
+    (microphone(), screen(), control())
+}

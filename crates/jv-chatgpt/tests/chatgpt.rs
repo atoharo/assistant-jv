@@ -39,6 +39,8 @@ struct Sim {
     refreshes: u32,
     refresh_fails: Option<(u16, Value)>,
     refresh_delay: Duration,
+    code_delay: Duration,
+    revoke_delay: Duration,
     challenge: String,
     // API.
     answers: VecDeque<ResponseTemplate>,
@@ -122,12 +124,12 @@ impl Sim {
             "refresh_token": format!("rt-secret-{}", self.serial),
             "token_type": "Bearer", "expires_in": self.expires_in, "scope": self.scope,
         });
-        let mut wait = Duration::ZERO;
-        if f["grant_type"] == "authorization_code" {
+        let wait = if f["grant_type"] == "authorization_code" {
             answer["id_token"] = json!(self.id_token(&f["client_id"]));
+            self.code_delay
         } else {
-            wait = self.refresh_delay;
-        }
+            self.refresh_delay
+        };
         ResponseTemplate::new(200)
             .set_body_json(answer)
             .set_delay(wait)
@@ -170,7 +172,7 @@ impl Respond for Fake {
                 let f = form(req);
                 assert_eq!(f["token_type_hint"], "refresh_token");
                 s.revoked.push(f["token"].clone());
-                ResponseTemplate::new(200)
+                ResponseTemplate::new(200).set_delay(s.revoke_delay)
             }
             "/api/accounts/oauth/token" => s.token(&form(req)),
             "/v1/models" => ResponseTemplate::new(200).set_body_json(json!({"models": [
@@ -231,6 +233,8 @@ impl World {
             refreshes: 0,
             refresh_fails: None,
             refresh_delay: Duration::ZERO,
+            code_delay: Duration::ZERO,
+            revoke_delay: Duration::ZERO,
             challenge: String::new(),
             answers: VecDeque::new(),
             calls: vec![],
@@ -311,6 +315,17 @@ impl World {
     fn file(&self) -> Value {
         let path = self.dir.path().join("chatgpt/chatgpt.json");
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    /// OpenAI is told in the background, so wait a little for it.
+    async fn revoked(&self, tokens: &[&str]) {
+        for _ in 0..200 {
+            if self.sim().revoked == tokens {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("revoked: {:?}, not {tokens:?}", self.sim().revoked);
     }
 
     async fn ask(&self, req: ModelRequest) -> veilrig_core::Result<Vec<ModelChunk>> {
@@ -891,7 +906,7 @@ async fn sign_out() {
     let host = std::fs::read(w.dir.path().join("chatgpt/host-id")).unwrap();
     w.gpt.sign_out().await;
     assert_eq!(w.gpt.status(), Status::SignedOut);
-    assert_eq!(w.sim().revoked, ["rt-secret-1"]);
+    w.revoked(&["rt-secret-1"]).await;
     assert_no_secrets(&w.file().to_string());
     assert_eq!(
         w.gpt.models().await.unwrap_err().problem(),
@@ -913,6 +928,113 @@ async fn sign_out() {
     let (r, asked, _) = w.sign_in("code=code-secret&client_id=oaiapp_2").await;
     r.unwrap();
     assert_eq!(asked["client_id"], "dynamic_agent_client");
+}
+
+#[tokio::test]
+async fn signing_out_does_not_wait_for_openai() {
+    let w = World::signed_in().await;
+    w.sim().revoke_delay = Duration::from_secs(5);
+    let started = std::time::Instant::now();
+    w.gpt.sign_out().await;
+    assert!(w.file()["tokens"].is_null());
+    w.revoked(&["rt-secret-1"]).await;
+    w.sign_in("code=code-secret").await.0.unwrap();
+    w.gpt.use_another_account().await;
+    assert!(w.file()["client_id"].is_null());
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn signing_out_during_a_renewal_saves_nothing() {
+    let w = World::new().await;
+    w.sim().expires_in = 1;
+    w.sign_in("client_id=oaiapp_1&code=code-secret")
+        .await
+        .0
+        .unwrap();
+    w.sim().refresh_delay = Duration::from_millis(400);
+    let g = w.gpt.clone();
+    let call = tokio::spawn(async move { g.models().await });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let started = std::time::Instant::now();
+    w.gpt.sign_out().await;
+    assert!(started.elapsed() < Duration::from_millis(200));
+    assert_eq!(
+        call.await.unwrap().unwrap_err().problem(),
+        Problem::NotSignedIn
+    );
+    assert!(w.file()["tokens"].is_null());
+    assert_eq!(w.gpt.status(), Status::SignedOut);
+    // The one that was in use and the one that came too late.
+    w.revoked(&["rt-secret-1", "rt-secret-2"]).await;
+}
+
+#[tokio::test]
+async fn after_the_folder_is_deleted_anyone_can_sign_in() {
+    let w = World::signed_in().await;
+    let folder = w.dir.path().join("chatgpt");
+    let host = std::fs::read(folder.join("host-id")).unwrap();
+    w.gpt.sign_out().await;
+    std::fs::remove_dir_all(&folder).unwrap();
+
+    w.sim().sub = "user-2";
+    let (r, asked, _) = w.sign_in("client_id=oaiapp_2&code=code-secret").await;
+    r.unwrap();
+    assert_eq!(asked["client_id"], "dynamic_agent_client");
+    assert_eq!(w.file()["sub"], "user-2");
+    assert_ne!(std::fs::read(folder.join("host-id")).unwrap(), host);
+    // It was really saved, not only kept in memory.
+    let again = ChatGpt::with_endpoints(&folder, w.ep.clone()).unwrap();
+    assert_ne!(again.status(), Status::SignedOut);
+
+    // The same when the folder goes away while someone is signed in.
+    std::fs::remove_dir_all(&folder).unwrap();
+    w.sim().sub = "user-3";
+    let (r, _, _) = w.sign_in("client_id=oaiapp_3&code=code-secret").await;
+    r.unwrap();
+    assert_eq!(w.file()["sub"], "user-3");
+}
+
+#[tokio::test]
+async fn a_dropped_or_overtaken_sign_in_saves_no_account() {
+    let w = World::new().await;
+    w.sim().code_delay = Duration::from_millis(400);
+    // Dropped while the browser is open.
+    let mut port = 0;
+    let wait = w.gpt.sign_in(|u| {
+        port = port_of(&w.visit(u));
+        Ok(())
+    });
+    let cut = tokio::time::timeout(Duration::from_millis(50), wait).await;
+    assert!(cut.is_err());
+    std::net::TcpListener::bind(("127.0.0.1", port)).expect("the listener is closed");
+
+    // Dropped after the browser came back, while the code is being exchanged.
+    let wait = w.gpt.sign_in(|u| {
+        let q = w.visit(u);
+        let target = format!(
+            "/auth/callback?client_id=oaiapp_1&code=code-secret&state={}",
+            q["state"]
+        );
+        tokio::spawn(browse(port_of(&q), "GET", target));
+        Ok(())
+    });
+    let cut = tokio::time::timeout(Duration::from_millis(200), wait).await;
+    assert!(cut.is_err());
+    assert_eq!(w.sim().serial, 1);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(w.gpt.status(), Status::SignedOut);
+    assert!(!w.dir.path().join("chatgpt/chatgpt.json").exists());
+
+    // Not dropped, but the person signed out meanwhile.
+    let out = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        w.gpt.sign_out().await;
+    };
+    let ((r, _, _), ()) = tokio::join!(w.sign_in("client_id=oaiapp_1&code=code-secret"), out);
+    assert!(r.unwrap_err().to_string().contains("signed out"));
+    assert!(w.file()["tokens"].is_null());
+    w.revoked(&["rt-secret-2"]).await;
 }
 
 #[tokio::test]

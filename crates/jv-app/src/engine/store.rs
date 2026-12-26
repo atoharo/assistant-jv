@@ -6,9 +6,12 @@ use std::path::{Path, PathBuf};
 
 /// Every file of the app lives here.
 pub fn app_dir() -> PathBuf {
-    veilrig_core::paths::config_base()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("assistant-jv")
+    // On Windows the usual settings folder is copied to a company server; this one stays here.
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let base = veilrig_core::paths::config_base();
+    base.unwrap_or_else(std::env::temp_dir).join("assistant-jv")
 }
 
 /// Create a folder only this person can read.
@@ -20,6 +23,26 @@ pub fn private_dir(dir: &Path) -> std::io::Result<()> {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+/// Remove everything in the folder except the lock that keeps a second copy from starting.
+pub fn empty_dir(dir: &Path) -> std::io::Result<()> {
+    let mut problem = None;
+    for e in std::fs::read_dir(dir)?.flatten() {
+        if e.file_name() == "running.lock" {
+            continue;
+        }
+        let p = e.path();
+        let r = if e.file_type().is_ok_and(|t| t.is_dir()) {
+            std::fs::remove_dir_all(&p)
+        } else {
+            std::fs::remove_file(&p)
+        };
+        if let Err(x) = r {
+            problem = Some(x);
+        }
+    }
+    problem.map_or(Ok(()), Err)
 }
 
 fn file(dir: &Path) -> PathBuf {
@@ -89,7 +112,7 @@ pub fn tidy(mut s: Settings) -> Settings {
         .iter()
         .map(|b| clean(b, 80))
         // A one-letter entry would match nearly every window.
-        .filter(|b| b.chars().count() >= 3)
+        .filter(|b| b.chars().count() >= 2)
         .collect();
     s.blocked.dedup();
     s

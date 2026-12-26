@@ -73,21 +73,53 @@ pub fn node_at(nodes: &[A11yNode], p: Point) -> Option<&A11yNode> {
 }
 
 /// Lower-case words of `s` (letters and digits only).
-fn words(s: &str) -> Vec<String> {
+pub(crate) fn words(s: &str) -> Vec<String> {
     s.split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(|w| w.to_lowercase())
         .collect()
 }
 
+/// Whether `want` appears in `have` as whole words. Joined and split spellings are the same thing:
+/// "Check-out", "check out" and "Checkout", or "i-send" and "isend".
+fn has_phrase(have: &[String], want: &[String]) -> bool {
+    if want.is_empty() {
+        return false;
+    }
+    let joined = want.concat();
+    (1..=want.len() + 2).any(|n| have.windows(n).any(|w| w.concat() == joined))
+}
+
 /// The first of `phrases` that appears in `name` as whole words ("Send" and "Send now" match
 /// "send"; "Sender settings" and "Resend" do not).
 pub fn matching_phrase<'a>(name: &str, phrases: &'a [String]) -> Option<&'a str> {
+    matching_phrases(name, phrases).next()
+}
+
+/// Every one of `phrases` that appears in `name` as whole words, in list order.
+pub fn matching_phrases<'a>(
+    name: &str,
+    phrases: &'a [String],
+) -> impl Iterator<Item = &'a str> + use<'a> {
     let have = words(name);
-    phrases.iter().map(String::as_str).find(|p| {
+    phrases
+        .iter()
+        .map(String::as_str)
+        .filter(move |p| has_phrase(&have, &words(p)))
+}
+
+/// Whether one of these plain words or phrases appears in `text` as whole words.
+pub fn has_any(text: &str, phrases: &[&str]) -> bool {
+    let have = words(text);
+    phrases.iter().any(|p| {
         let want = words(p);
         !want.is_empty() && have.windows(want.len()).any(|w| w == want.as_slice())
     })
+}
+
+/// How many words a name has.
+pub fn word_count(name: &str) -> usize {
+    words(name).len()
 }
 
 /// The numbered list shown to the model. `to_shown` converts a desktop rectangle into the
@@ -139,6 +171,86 @@ pub fn default_confirm_names() -> Vec<String> {
         "uninstall",
         "empty trash",
         "discard",
+        "reply",
+        "reply all",
+        "forward",
+        "share",
+        "tweet",
+        "comment",
+        "invite",
+        "confirm",
+        "accept",
+        "agree",
+        "approve",
+        "authorize",
+        "authorise",
+        "allow",
+        "order",
+        "order now",
+        "complete purchase",
+        "subscribe",
+        "start trial",
+        "donate",
+        "withdraw",
+        "deposit",
+        "top up",
+        "cash in",
+        "send money",
+        "book",
+        "reserve",
+        "apply",
+        "overwrite",
+        "replace",
+        "reset",
+        "trash",
+        "move to trash",
+        "archive",
+        "unsubscribe",
+        "deactivate",
+        "close account",
+        "leave",
+        "block",
+        "merge",
+        "deploy",
+        "install",
+        "log out",
+        "sign out",
+        "go live",
+        // Tagalog
+        "ipadala",
+        "isend",
+        "i-send",
+        "magpadala",
+        "sagutin",
+        "ipasa",
+        "ibahagi",
+        "i-post",
+        "i-share",
+        "bayaran",
+        "magbayad",
+        "bumili",
+        "bilhin",
+        "umorder",
+        "i-order",
+        "mag-order",
+        "mag-checkout",
+        "kumpirmahin",
+        "i-confirm",
+        "tanggapin",
+        "sumang-ayon",
+        "aprubahan",
+        "burahin",
+        "i-delete",
+        "tanggalin",
+        "alisin",
+        "isumite",
+        "i-submit",
+        "ilipat",
+        "maglipat",
+        "mag-cash in",
+        "kanselahin",
+        "i-uninstall",
+        "mag-subscribe",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -234,6 +346,32 @@ mod tests {
             Some("confirm order")
         );
         assert!(matching_phrase("Send", &[]).is_none());
+        // Hyphens and joined spellings do not hide a word.
+        for yes in [
+            "Check-out",
+            "Check out",
+            "I-send",
+            "Isend",
+            "Mag-checkout",
+            "Magcheckout",
+            "Log-out",
+            "Logout",
+            "Mag-cash in",
+            "Bayaran na",
+            "Reply all",
+        ] {
+            assert!(matching_phrase(yes, &p).is_some(), "{yes}");
+        }
+        for no in [
+            "Facebook",
+            "Notebook",
+            "Bookmarks",
+            "Border",
+            "Shared drives",
+            "Display",
+        ] {
+            assert!(matching_phrase(no, &p).is_none(), "{no}");
+        }
     }
 
     #[test]

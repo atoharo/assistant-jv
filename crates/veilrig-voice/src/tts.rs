@@ -460,12 +460,13 @@ pub fn announce_with(speaker: &Arc<Speaker>, session: &veilrig_agent::Session, n
                         speaker.enqueue_text(summary);
                     }
                 } else {
-                    speaker.say(summary);
+                    // After what is being said, not over it.
+                    speaker.enqueue_text(summary);
                 }
                 true
             }
             Event::Error { message } => {
-                speaker.say(&format!("Something went wrong. {message}"));
+                speaker.enqueue_text(&format!("Something went wrong. {message}"));
                 true
             }
             Event::Stopped { .. } => true,
@@ -491,7 +492,8 @@ struct Core {
     queue: VecDeque<String>,
     running: bool,
     worker: Option<JoinHandle<()>>,
-    /// Sentences that started playing, newest last (for recognising our own echo).
+    /// Sentences that were played, newest last, with the time each was last heard (for
+    /// recognising our own echo).
     recent: VecDeque<(String, Instant)>,
 }
 
@@ -502,7 +504,10 @@ pub struct Speaker {
     max_chars: usize,
     core: Arc<Mutex<Core>>,
     on_error: Arc<dyn Fn(String) + Send + Sync>,
+    clean: Option<Clean>,
 }
+
+type Clean = Arc<dyn Fn(&str) -> String + Send + Sync>;
 
 /// How long a spoken sentence still counts as "what we just said" for echo detection. Long enough
 /// to cover playback plus the delay of transcribing it.
@@ -515,7 +520,23 @@ impl Speaker {
             max_chars,
             core: Arc::new(Mutex::new(Core::default())),
             on_error: Arc::new(|e| tracing::warn!("speech failed: {e}")),
+            clean: None,
         }
+    }
+
+    /// Rewrite every text before it is spoken. `f` gets the whole text as it was given, before
+    /// symbols are dropped and it is cut into sentences. An empty result is not spoken.
+    pub fn with_clean(mut self, f: Arc<dyn Fn(&str) -> String + Send + Sync>) -> Self {
+        self.clean = Some(f);
+        self
+    }
+
+    fn sentences(&self, text: &str) -> Vec<String> {
+        let clean = self.clean.as_ref().map(|f| f(text));
+        split_sentences(&prepare_speech(
+            clean.as_deref().unwrap_or(text),
+            self.max_chars,
+        ))
     }
 
     pub fn on_error(mut self, f: impl Fn(String) + Send + Sync + 'static) -> Self {
@@ -523,9 +544,13 @@ impl Speaker {
         self
     }
 
-    /// Replace anything being said with `text`. Must be called inside a tokio runtime.
+    /// Replace anything being said with `text`. Must be called inside a tokio runtime. A text
+    /// with nothing to say in it changes nothing.
     pub fn say(&self, text: &str) {
-        let sentences = split_sentences(&prepare_speech(text, self.max_chars));
+        let sentences = self.sentences(text);
+        if sentences.is_empty() {
+            return;
+        }
         let mut core = self.core.lock().unwrap();
         Self::stop_locked(&mut core);
         self.push_locked(&mut core, sentences);
@@ -533,7 +558,7 @@ impl Speaker {
 
     /// Add `text` after whatever is already being said.
     pub fn enqueue_text(&self, text: &str) {
-        let sentences = split_sentences(&prepare_speech(text, self.max_chars));
+        let sentences = self.sentences(text);
         let mut core = self.core.lock().unwrap();
         self.push_locked(&mut core, sentences);
     }
@@ -572,6 +597,9 @@ impl Speaker {
                 if let Err(e) = tts.speak(&next).await {
                     on_error(e.to_string());
                 }
+                if let Some(last) = state.lock().unwrap().recent.back_mut() {
+                    last.1 = Instant::now();
+                }
             }
         }));
     }
@@ -581,7 +609,17 @@ impl Speaker {
         self.core.lock().unwrap().running
     }
 
-    /// What was said (started playing) within `within`, oldest first, as one text. The microphone
+    /// The sentence that is playing or was played last.
+    pub fn last_sentence(&self) -> Option<String> {
+        self.core
+            .lock()
+            .unwrap()
+            .recent
+            .back()
+            .map(|(s, _)| s.clone())
+    }
+
+    /// What was said (still playing at some moment) within `within`, oldest first, as one text. The microphone
     /// can hear this back: see [`veilrig_core::audio::echo_overlap`].
     pub fn recent_speech(&self, within: Duration) -> String {
         let core = self.core.lock().unwrap();
@@ -595,6 +633,11 @@ impl Speaker {
 
     fn stop_locked(core: &mut Core) {
         core.queue.clear();
+        if core.running
+            && let Some(last) = core.recent.back_mut()
+        {
+            last.1 = Instant::now();
+        }
         core.running = false;
         if let Some(h) = core.worker.take() {
             h.abort(); // dropping the player kills it
@@ -750,6 +793,51 @@ mod tests {
         assert_eq!(
             l,
             ["Alpha beta gamma.", "One two three.", "Seven eight nine."]
+        );
+    }
+
+    #[tokio::test]
+    async fn texts_are_cleaned_whole_before_they_are_cut_up() {
+        let m = MockTts::default();
+        let said = m.said.clone();
+        let seen = Arc::new(Mutex::new(vec![]));
+        let s2 = seen.clone();
+        let sp = Speaker::new(Arc::new(m), 500).with_clean(Arc::new(move |t: &str| {
+            s2.lock().unwrap().push(t.to_string());
+            if t.contains("[jv:not_signed_in]") {
+                "Please sign in again.".into()
+            } else if t.contains("os error") {
+                String::new()
+            } else {
+                t.to_string()
+            }
+        }));
+        sp.say("Oh no. [jv:not_signed_in] Try later.");
+        sp.enqueue_text("It broke. platform error: os error 5. Sorry.");
+        sp.enqueue_text("All done now.");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            *said.lock().unwrap(),
+            ["Please sign in again.", "All done now."]
+        );
+        assert_eq!(
+            seen.lock().unwrap()[0],
+            "Oh no. [jv:not_signed_in] Try later."
+        );
+        assert_eq!(sp.last_sentence().as_deref(), Some("All done now."));
+        sp.say("os error 1");
+        assert_eq!(sp.last_sentence().as_deref(), Some("All done now."));
+    }
+
+    #[tokio::test]
+    async fn a_long_sentence_counts_as_recent_from_its_end() {
+        let sp = Speaker::new(Arc::new(Gate(Arc::default())), 500);
+        sp.say("One long sentence.");
+        tokio::time::sleep(Duration::from_millis(280)).await;
+        assert!(!sp.is_speaking());
+        assert_eq!(
+            sp.recent_speech(Duration::from_millis(180)),
+            "One long sentence."
         );
     }
 

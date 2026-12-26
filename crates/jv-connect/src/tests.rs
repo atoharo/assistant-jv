@@ -867,6 +867,99 @@ async fn activity_is_short_capped_and_clearable_and_everything_can_be_deleted() 
 }
 
 #[tokio::test]
+async fn after_delete_my_data_nothing_is_written_until_the_start() {
+    let m = serve(|m| m.oauth = true).await;
+    let d = dir();
+    let c = open(&d);
+    let id = joined(&c, &m, "Office").await;
+    c.remember("likes tea").unwrap();
+    // A sign-in that still waits for the browser.
+    let (waiting, other) = (c.clone(), serve(|m| m.oauth = true).await);
+    let url = format!("{}/mcp", other.lock().unwrap().base);
+    let second = c.add("Second", &url).unwrap();
+    let waiting = tokio::spawn(async move { waiting.connect(&second, |_| {}).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let last = m.lock().unwrap().refresh.clone();
+
+    c.forget_everything().await;
+    assert_eq!(m.lock().unwrap().revoked, [last]);
+    assert!(waiting.await.unwrap().is_err());
+    assert!(c.memories().is_empty() && c.connections().iter().all(|c| !c.connected));
+    assert!(c.connections().iter().all(|x| x.id != id));
+
+    c.log("late");
+    c.set_alerts(false);
+    assert!(c.remember("late").is_err());
+    assert!(c.add("Late", "https://mcp.example.com/mcp").is_err());
+    c.clone().remove("notion").unwrap_err();
+    assert!(!d.0.join("connect").exists());
+
+    c.start_again();
+    assert!(c.activity().is_empty() && c.alerts_on());
+    assert_eq!(c.connections().len(), SUGGESTIONS.len());
+    assert!(!d.0.join("connect").exists());
+    c.remember("likes coffee").unwrap();
+    assert_eq!(open(&d).memories()[0].text, "likes coffee");
+}
+
+#[tokio::test]
+async fn deleting_does_not_wait_for_a_service_that_is_silent() {
+    let m = serve(|m| m.oauth = true).await;
+    let d = dir();
+    let c = open(&d);
+    let id = joined(&c, &m, "Office").await;
+    // Accepts the connection and never answers.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to = format!("http://{}/revoke", silent.local_addr().unwrap());
+    c.state().tokens.get_mut(&id).unwrap().revocation_endpoint = Some(to);
+    let started = Instant::now();
+    c.forget_everything().await;
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_secs(2) && took < Duration::from_secs(5),
+        "{took:?}"
+    );
+    assert!(!d.0.join("connect").exists());
+}
+
+#[tokio::test]
+async fn a_briefing_under_way_leaves_nothing_after_a_delete() {
+    let m = serve(|_| {}).await;
+    let d = dir();
+    let c = open(&d);
+    let late = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = late.local_addr().unwrap().port();
+    joined(&c, &m, "Office").await;
+    let cal = c
+        .add("Cal", &format!("http://127.0.0.1:{port}/cal.ics"))
+        .unwrap();
+    c.change(&cal, |c| c.on = true);
+    let c2 = c.clone();
+    let brief = tokio::spawn(async move { c2.today("Sam", None).await });
+    let (held, _) = late.accept().await.unwrap();
+    c.forget_everything().await;
+    c.start_again();
+    drop(held);
+    drop(late);
+    brief.await.unwrap();
+    assert!(!d.0.join("connect").exists());
+    assert!(c.connections().iter().all(|c| !c.connected));
+}
+
+#[tokio::test]
+async fn a_search_with_a_secret_or_a_page_of_text_is_asked() {
+    let m = serve(|_| {}).await;
+    let d = dir();
+    let c = open(&d);
+    joined(&c, &m, "Office").await;
+    let t = c.tools();
+    let q = |q: String| t.question("office__search", &json!({ "q": q }));
+    assert!(q("tea".into()).is_none());
+    assert!(q("the bank pin is 4821".into()).is_some());
+    assert!(q("x".repeat(400)).is_some());
+}
+
+#[tokio::test]
 async fn suggestions_wait_and_the_list_is_checked() {
     let d = dir();
     let c = open(&d);

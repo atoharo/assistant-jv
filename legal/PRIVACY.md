@@ -9,7 +9,7 @@ Version 2026-12-26.
 - The microphone is on while the app runs and is not muted. Speech is turned into text on your computer.
   The sound is not saved and not sent.
 - When you ask for something, the text of your request and pictures of your screen **are sent to OpenAI**,
-  through your own ChatGPT account.
+  through your own ChatGPT account. Copied text and the titles of open windows can be sent too.
 - If you connect services, such as a calendar, the app reads them when it starts and about every ten
   minutes, to tell you about your day. What it reads can also be sent to OpenAI.
 - What the app remembers stays in a folder on your computer, and you can delete it.
@@ -26,14 +26,18 @@ Version 2026-12-26.
 ### Speech that is not for the app, as text
 
 - Where: only in the computer's working memory. Not saved.
-- Who receives it: nobody, unless the app takes it for a request by mistake.
-- Why: to notice the app's name.
-- How long: dropped right away.
+- Who receives it: nobody, unless the app takes it for a request. Then it is sent to OpenAI like any request.
+- When that can happen: the app can mishear its name. Also, for about 8 seconds after it has spoken or finished
+  something, **it listens without its name**, so that you can go on talking. In that time, it takes what it hears
+  for a request if it sounds like one, whoever says it.
+- Why: to notice the app's name, and to let you answer without repeating it.
+- How long: dropped right away when it is not taken for a request.
 
 ### Your requests and the conversation about them
 
 - Where: in working memory. A short note of what was done goes to the activity list.
-- Who receives it: OpenAI.
+- Who receives it: OpenAI. If the app opens a web address for you, that website receives what is in the address,
+  such as the words of a search.
 - Why: to understand and do what you ask.
 - How long: here, while it is needed. For the copy at OpenAI, see "OpenAI" below.
 
@@ -44,14 +48,29 @@ Version 2026-12-26.
 - Why: to see where to click and what to read.
 - How long: here, while the task runs. For the copy at OpenAI, see "OpenAI" below.
 
+### Copied text and titles of open windows
+
+- Where: in working memory while a task runs. Not saved.
+- Who receives it: OpenAI, when the app reads them for a task. It can read the text you copied last (the
+  clipboard) and the titles of the windows that are open. A title can hold the name of a document, a person or a
+  web page.
+- Why: to copy and paste for you, and to find the right window.
+- How long: here, while the task runs. For the copy at OpenAI, see "OpenAI" below.
+- What you can do: do not leave a password or another secret in the clipboard when you give the app a task.
+
 ### Your sign-in
 
-- Where: a private file on your computer, with your name, email address and access tokens from OpenAI, and a
-  random number that stands for this installation.
-- Who receives it: OpenAI, to know it is you.
+- Where: private files on your computer. They hold your name, email address and access tokens from OpenAI, the
+  number OpenAI gave this app for you (client id), the number of your OpenAI account (account id), and a random
+  number that stands for this installation.
+- Who receives it: OpenAI, to know it is you. If you have to sign in again without having signed out, your email
+  address and a signed note from OpenAI that says who you are can be part of the web address that opens in your
+  browser, so that OpenAI's page can fill it in. That address can stay in your browser's history.
 - Why: to use your ChatGPT plan.
-- How long: signing out deletes the access tokens. Your name, email address and the random number stay, so that
-  you can sign in again, until you choose "Delete my data".
+- How long: signing out deletes your name, email address and access tokens here. The app then asks OpenAI to
+  cancel the access; this can fail when OpenAI cannot be reached. Only the client id, the account id and the
+  random number stay, so that you can sign in again, until you choose "Delete my data". If you choose to use
+  another account, only the random number stays.
 
 ### Things you asked the app to remember
 
@@ -69,11 +88,23 @@ Version 2026-12-26.
 
 ### Services and calendars you connect
 
-- Where: their addresses, the access they gave the app, and a short list of reminders already given (kept for about
-  90 days), in private files on your computer.
-- Who receives it: the service gets the app's requests. What it answers can be sent to OpenAI.
-- Why: to read or do things there for you, and to tell you about your day.
-- How long: until you remove the connection. The service has its own rules.
+- Where: in private files on your computer: their addresses, the access they gave the app, and the names and
+  descriptions of the tools they offer. The app also keeps a list of reminders it has given. That list holds the
+  titles of the events and tasks.
+- Who receives it: the service gets the app's requests, and what is in them. OpenAI gets the names and
+  descriptions of the tools with your requests, and can get what the service answers.
+- Why: to read or do things there for you, to tell you about your day, and not to remind you twice.
+- How long: until you remove the connection. Reminders are kept for about 90 days, or longer while a task is
+  still open, also after you remove the connection. The service has its own rules.
+
+### Damaged files
+
+- Where: if a file with settings, notes or connections cannot be read, the app sets it aside in its folder, with
+  "damaged" in its name, and starts a new one.
+- Who receives it: nobody.
+- Why: so that what was in it is not lost.
+- How long: until you choose "Delete my data" or delete the file yourself. It can still hold what the old file
+  held, such as notes or access to a service.
 
 ### Downloads and the update check
 
@@ -122,10 +153,12 @@ information. Before you do:
 ## How to see, correct and delete your data
 
 - **Memory and activity:** look at them, and delete one or all, in the app.
-- **Sign-in:** choose Sign out in Settings.
-- **Everything on this computer, speech models included:** choose "Delete my data" in Settings. Removing the app
-  itself does not delete its folder. You can also delete the folder yourself. On a Mac it is
-  `~/Library/Application Support/assistant-jv`, and on Windows `%APPDATA%\assistant-jv`.
+- **Sign-in:** choose Sign out in Settings. "Your sign-in" above says what stays.
+- **Everything on this computer, speech models included:** choose "Delete my data" in Settings. The app also
+  tries to tell OpenAI and the connected services that its access is over. If one cannot be reached, end the
+  access there yourself. Removing the app itself does not delete its folder. You can also delete the folder
+  yourself. On a Mac it is `~/Library/Application Support/assistant-jv`, and on Windows
+  `%LOCALAPPDATA%\assistant-jv`.
 - **At OpenAI or a connected service:** use that service's own privacy settings, or write to it.
 
 ## Security

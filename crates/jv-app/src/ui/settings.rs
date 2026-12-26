@@ -150,7 +150,10 @@ impl App {
                         match now {
                             Section::You => self.you(ui),
                             Section::Screen => self.window_and_start(ui),
-                            Section::Safety => self.blocked(ui),
+                            Section::Safety => {
+                                self.missing_permissions(ui);
+                                self.blocked(ui);
+                            }
                             Section::Connections => self.connections(ui),
                             Section::Memory => self.memory(ui),
                             Section::Activity => self.activity(ui),
@@ -224,6 +227,58 @@ impl App {
                 self.act(Action::DownloadSpeech);
             }
         });
+    }
+
+    /// What was skipped in the setup, or switched off since. Nothing when all is allowed.
+    fn missing_permissions(&mut self, ui: &mut Ui) {
+        let all = !cfg!(windows);
+        let list = [
+            (
+                "Microphone",
+                "I cannot hear you.",
+                self.view.microphone.clone(),
+                Action::AskMicrophone,
+                true,
+            ),
+            (
+                "Screen recording",
+                "I cannot see the app you want me to use.",
+                self.view.screen.clone(),
+                Action::AskScreen,
+                all,
+            ),
+            (
+                "Accessibility",
+                "I cannot click or type for you.",
+                self.view.control.clone(),
+                Action::AskControl,
+                all,
+            ),
+        ];
+        let missing: Vec<_> = list
+            .into_iter()
+            .filter(|l| l.4 && l.2 != Permission::Allowed)
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        title(ui, "Permissions");
+        for (name, why, _, ask, _) in missing {
+            row(ui, name, why, 110.0, |ui| {
+                if button_as(
+                    ui,
+                    "Allow",
+                    Some(&format!("Allow {name}")),
+                    Look::Main,
+                    true,
+                )
+                .clicked()
+                {
+                    self.act(ask);
+                }
+            });
+        }
+        ui.add_space(14.0);
     }
 
     fn window_and_start(&mut self, ui: &mut Ui) {

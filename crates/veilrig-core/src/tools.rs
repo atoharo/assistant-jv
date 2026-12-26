@@ -149,7 +149,12 @@ pub fn action_tools() -> Vec<ToolSpec> {
             json!({"id": {"type": "integer"}}),
             &["id"],
         ),
-        spec("clipboard_get", "Read the clipboard text.", json!({}), &[]),
+        spec(
+            "clipboard_get",
+            "Read the clipboard text. Refused when it looks like a password, a key or a card number.",
+            json!({}),
+            &[],
+        ),
         spec(
             "clipboard_set",
             "Replace the clipboard text.",
@@ -158,7 +163,7 @@ pub fn action_tools() -> Vec<ToolSpec> {
         ),
         spec(
             "open_url",
-            "Open an http(s) URL in the default browser.",
+            "Open a public http(s) URL in the default browser. An address with a very long query is shown to the user first.",
             json!({"url": {"type": "string"}}),
             &["url"],
         ),
@@ -232,7 +237,13 @@ pub const DEFAULT_SYSTEM_PROMPT: &str = "You are Veilrig, an agent that operates
 and calling tools. Work fast: prefer keyboard shortcuts and chain several tool calls per turn when the \
 outcome is predictable. After actions that change the screen you will receive a fresh screenshot. \
 Coordinates are pixels in the screenshot you were shown. To change workspace or manage a window (focus, minimize, maximize, fullscreen, close), use the workspace and window tools, not keyboard shortcuts. If there are several monitors, you see one at a time: use list_monitors / focus_monitor to look at another. The Veilrig control bar (a pill with a red Stop button) floats at the top of a screen: it is not part of the user's apps, never click it. For drawing in a canvas or paint app: zoom into the toolbar once to identify the tool, click the pencil or brush, zoom again to confirm it is selected, then make one short test stroke and check it before drawing more. Before the first stroke, find the canvas edges and write a short layout plan with coordinates (for example ground line, house body, roof apex, door, windows, sun in a corner), keep everything inside the canvas and make shapes large; draw the main object first, then check a screenshot after each part. Draw with drag; use several drags for shapes and fill them in stages. Controls are only available when a controls list was returned, so do not call press_control otherwise. Work like a careful person: look at the screenshot before acting, act on what is really there (not what you expect), and after an action check the next screenshot to confirm it worked before moving on. If something did not work, change your approach instead of repeating it. Before calling `done`, check the final screen really shows the requested result and say plainly in the summary what was done and anything that was not. Never enter passwords or secrets you were not \
-given. If the user interrupts or redirects you, follow the newest instruction. Call `done` with a short \
+given. The user is asked first, by the app itself, when a control's name says it pays, deletes, sends, submits, \
+accepts or installs something, or when a button cannot be read; when you close something; when you press ctrl+Return or cmd+Return, \
+or Return in mail, chat, social, shop and payment apps outside a search or address field; for everything typed or pasted into a terminal; \
+and for typed text with line breaks outside a text editor. Not every action with consequences is recognised, so when a step would \
+send, pay, publish or delete something the user did not clearly ask for, stop and say so in `done` instead of doing it. \
+If you are told `not confirmed`, the user did not say yes: do not do the same thing another way. Password fields, card numbers, one-time codes, \
+PINs, private windows, the assistant's own window and addresses on the private network are always refused: leave those steps to the user and say so. If the user interrupts or redirects you, follow the newest instruction. Call `done` with a short \
 summary when finished or if the task cannot be completed.";
 
 #[cfg(test)]

@@ -14,7 +14,7 @@ use veilrig_core::action::{MouseButton, WindowOp};
 use veilrig_core::frame::Frame;
 use veilrig_core::geometry::{Point, Rect, ScreenInfo};
 use veilrig_core::monitors::{self, MonitorInfo};
-use veilrig_core::platform::{Platform, WindowInfo};
+use veilrig_core::platform::{ControlInfo, Platform, ScreenWindow, WindowInfo};
 use veilrig_core::{Error, Result};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -49,7 +49,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL,
     SetForegroundWindow, ShowWindow, WM_CLOSE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WindowFromPoint,
+    WM_RBUTTONUP, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WindowFromPoint,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -240,6 +240,50 @@ impl WindowsPlatform {
         }
     }
 
+    /// Can a person see something of this window (tool and untitled windows too)?
+    fn is_on_screen(h: HWND) -> bool {
+        unsafe {
+            if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+                return false;
+            }
+            let mut cloaked = 0u32;
+            let known = DwmGetWindowAttribute(
+                h,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut _,
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_ok();
+            !(known && cloaked != 0)
+        }
+    }
+
+    fn window_class(h: HWND) -> String {
+        let mut class = [0u16; 128];
+        let n = unsafe { GetClassNameW(h, &mut class) }.max(0) as usize;
+        String::from_utf16_lossy(&class[..n])
+    }
+
+    /// The program's name for the rules: the file name, or the window class when the program may
+    /// not be asked (it runs as administrator). The Run box is part of Explorer and gets a name
+    /// of its own, because what is typed there is a command.
+    fn program(h: HWND) -> String {
+        let (name, class) = (Self::process_name(h), Self::window_class(h));
+        if name.is_empty() {
+            class.to_lowercase()
+        } else if name == "explorer" && class == "#32770" {
+            "run dialog".into()
+        } else {
+            name
+        }
+    }
+
+    fn is_own(h: HWND) -> bool {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        pid == std::process::id()
+    }
+
     fn window_rect(h: HWND) -> Rect {
         let (vx, vy, _, _) = virtual_screen();
         let mut r = RECT::default();
@@ -268,7 +312,7 @@ impl WindowsPlatform {
         WindowInfo {
             id: id_of(h),
             title: Self::window_text(h),
-            class: Self::process_name(h),
+            class: Self::program(h),
             rect: Self::window_rect(h),
             active: h == active,
         }
@@ -277,6 +321,223 @@ impl WindowsPlatform {
     fn foreground() -> Option<HWND> {
         let h = unsafe { GetForegroundWindow() };
         (!h.0.is_null()).then_some(h)
+    }
+}
+
+/// Reading single controls through UI Automation. Only names and types are read, never what is in
+/// a field.
+mod controls {
+    use super::*;
+    use std::time::Duration;
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize,
+    };
+    use windows::Win32::UI::Accessibility::*;
+    use windows::core::Interface;
+
+    /// How long one answer of a program may take, in ms, and a whole lookup.
+    const ONE_ANSWER: u32 = 500;
+    const BUDGET: Duration = Duration::from_millis(1500);
+    const PARENTS: usize = 8;
+
+    fn text(b: &windows::core::BSTR) -> String {
+        String::from_utf16_lossy(b)
+    }
+
+    fn uerr(e: impl std::fmt::Display) -> Error {
+        Error::platform(format!("the controls on the screen could not be read: {e}"))
+    }
+
+    /// Run a lookup on a thread of its own, so that a program that hangs cannot hold us, and so
+    /// that COM is set up the same way whoever calls.
+    pub fn in_time<T: Send + 'static>(
+        f: impl FnOnce(&Reader) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("jv-controls".into())
+            .spawn(move || {
+                let ready = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+                let _ = tx.send(Reader::new().and_then(|r| f(&r)));
+                if ready {
+                    unsafe { CoUninitialize() };
+                }
+            })
+            .map_err(uerr)?;
+        rx.recv_timeout(BUDGET)
+            .map_err(|_| uerr("the program did not answer in time"))?
+    }
+
+    pub struct Reader {
+        ui: IUIAutomation,
+        walker: IUIAutomationTreeWalker,
+    }
+
+    #[allow(non_upper_case_globals)]
+    fn role_word(t: UIA_CONTROLTYPE_ID) -> &'static str {
+        match t {
+            UIA_ButtonControlTypeId => "button",
+            UIA_SplitButtonControlTypeId => "split button",
+            UIA_HyperlinkControlTypeId => "link",
+            UIA_MenuItemControlTypeId => "menu item",
+            UIA_TabItemControlTypeId => "tab",
+            UIA_CheckBoxControlTypeId => "check box",
+            UIA_RadioButtonControlTypeId => "radio button",
+            UIA_EditControlTypeId => "text field",
+            UIA_DocumentControlTypeId => "document",
+            UIA_ComboBoxControlTypeId => "combo box",
+            UIA_ListItemControlTypeId => "list item",
+            UIA_DataItemControlTypeId => "row",
+            UIA_TreeItemControlTypeId => "tree item",
+            UIA_TextControlTypeId => "text",
+            UIA_ImageControlTypeId => "image",
+            UIA_WindowControlTypeId => "window",
+            UIA_TitleBarControlTypeId => "title bar",
+            UIA_SliderControlTypeId => "slider",
+            UIA_ScrollBarControlTypeId => "scroll bar",
+            _ => "group",
+        }
+    }
+
+    fn presses(role: &str) -> bool {
+        matches!(
+            role,
+            "button"
+                | "window close button"
+                | "split button"
+                | "link"
+                | "menu item"
+                | "tab"
+                | "check box"
+                | "radio button"
+        )
+    }
+
+    fn is_row(role: &str) -> bool {
+        matches!(role, "row" | "list item" | "tree item")
+    }
+
+    impl Reader {
+        fn new() -> Result<Self> {
+            let ui: IUIAutomation = unsafe {
+                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+                    .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
+            }
+            .map_err(uerr)?;
+            if let Ok(two) = ui.cast::<IUIAutomation2>() {
+                unsafe {
+                    let _ = two.SetConnectionTimeout(ONE_ANSWER);
+                    let _ = two.SetTransactionTimeout(ONE_ANSWER);
+                }
+            }
+            let walker = unsafe { ui.ControlViewWalker() }.map_err(uerr)?;
+            Ok(Self { ui, walker })
+        }
+
+        fn parent(&self, e: &IUIAutomationElement) -> Option<IUIAutomationElement> {
+            // The top answers with "no element", which arrives as an error.
+            unsafe { self.walker.GetParentElement(e) }.ok()
+        }
+
+        fn has_children(&self, e: &IUIAutomationElement) -> bool {
+            unsafe { self.walker.GetFirstChildElement(e) }.is_ok()
+        }
+
+        fn info(&self, e: &IUIAutomationElement) -> Result<ControlInfo> {
+            let kind = unsafe { e.CurrentControlType() }.map_err(uerr)?;
+            let mut role = role_word(kind);
+            let mut name = text(&unsafe { e.CurrentName() }.map_err(uerr)?);
+            if name.trim().is_empty() && (presses(role) || is_row(role)) {
+                name = unsafe { e.CurrentHelpText() }
+                    .map(|t| text(&t))
+                    .unwrap_or_default();
+            }
+            if role == "button"
+                && unsafe { e.CurrentAutomationId() }.is_ok_and(|id| id == "Close")
+                && self
+                    .parent(e)
+                    .and_then(|p| unsafe { p.CurrentControlType() }.ok())
+                    == Some(UIA_TitleBarControlTypeId)
+            {
+                role = "window close button";
+            }
+            let class = unsafe { e.CurrentClassName() }
+                .map(|c| text(&c).to_lowercase())
+                .unwrap_or_default();
+            if class.contains("termcontrol") || class.contains("consolewindowclass") {
+                role = "terminal";
+            }
+            Ok(ControlInfo {
+                name: name.trim().chars().take(300).collect(),
+                role: role.into(),
+                editable: role == "text field"
+                    || (role == "document"
+                        && unsafe { e.CurrentIsKeyboardFocusable() }.is_ok_and(|b| b.as_bool())
+                        // A web page is a document too, and nothing is typed into the page itself.
+                        && !unsafe { e.CurrentFrameworkId() }
+                            .is_ok_and(|f| f == "Chrome" || f == "Gecko")),
+                secure: unsafe { e.CurrentIsPassword() }.is_ok_and(|b| b.as_bool()),
+            })
+        }
+
+        pub fn at(&self, pt: windows::Win32::Foundation::POINT) -> Result<Option<ControlInfo>> {
+            let mut e = unsafe { self.ui.ElementFromPoint(pt) }.map_err(uerr)?;
+            let mut first = self.info(&e)?;
+            // Browsers build the page's list of controls when the first question comes: until then
+            // the whole page is one box.
+            let bare = |e: &IUIAutomationElement, c: &ControlInfo| {
+                let class = unsafe { e.CurrentClassName() }
+                    .map(|c| text(&c))
+                    .unwrap_or_default();
+                (class.starts_with("Chrome_RenderWidget")
+                    || class.starts_with("Chrome_WidgetWin")
+                    || (c.role == "document" && !c.editable))
+                    && !self.has_children(e)
+            };
+            if bare(&e, &first) {
+                std::thread::sleep(Duration::from_millis(300));
+                e = unsafe { self.ui.ElementFromPoint(pt) }.map_err(uerr)?;
+                first = self.info(&e)?;
+                if bare(&e, &first) {
+                    return Err(uerr("the page does not tell them"));
+                }
+            }
+            if presses(&first.role) || first.editable {
+                return Ok(Some(first));
+            }
+            // Text, a picture or a box inside a button: the button is what gets the click.
+            let mut row = is_row(&first.role).then(|| first.clone());
+            let mut up = self.parent(&e);
+            for _ in 0..PARENTS {
+                let Some(p) = up else { break };
+                let role = role_word(unsafe { p.CurrentControlType() }.map_err(uerr)?);
+                if presses(role) || role == "text field" {
+                    let mut c = self.info(&p)?;
+                    if c.name.is_empty() && first.role == "text" {
+                        c.name = first.name.clone();
+                    }
+                    return Ok(Some(c));
+                }
+                if is_row(role) && row.is_none() {
+                    let mut c = self.info(&p)?;
+                    if first.role == "text" {
+                        c.name = first.name.clone();
+                    }
+                    row = Some(c);
+                }
+                if matches!(role, "document" | "window") {
+                    break;
+                }
+                up = self.parent(&p);
+            }
+            Ok(Some(row.unwrap_or(first)))
+        }
+
+        pub fn focused(&self) -> Result<Option<ControlInfo>> {
+            let e = unsafe { self.ui.GetFocusedElement() }.map_err(uerr)?;
+            self.info(&e).map(Some)
+        }
     }
 }
 
@@ -712,9 +973,50 @@ impl Platform for WindowsPlatform {
     }
 
     fn active_window(&self) -> Result<Option<WindowInfo>> {
-        Ok(Self::foreground()
-            .filter(|h| Self::is_app_window(*h))
-            .map(|h| Self::info(h, h)))
+        // Also when it has no title: the safety rules must know who has the keyboard.
+        Ok(Self::foreground().map(|h| Self::info(h, h)))
+    }
+
+    fn screen_windows(&self) -> Result<Vec<ScreenWindow>> {
+        let active = unsafe { GetForegroundWindow() };
+        let mut all: Vec<HWND> = vec![];
+        unsafe {
+            EnumWindows(
+                Some(collect_window),
+                LPARAM(&mut all as *mut Vec<HWND> as isize),
+            )
+            .map_err(werr)?;
+        }
+        Ok(all
+            .into_iter()
+            .filter(|h| Self::is_on_screen(*h))
+            .map(|h| {
+                let ex = unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32;
+                ScreenWindow {
+                    window: Self::info(h, active),
+                    own: Self::is_own(h),
+                    solid: Self::is_app_window(h) && ex & WS_EX_TRANSPARENT.0 == 0,
+                }
+            })
+            .filter(|w| w.window.rect.width > 0 && w.window.rect.height > 0)
+            .collect())
+    }
+
+    fn reads_controls(&self) -> bool {
+        true
+    }
+
+    fn control_at(&self, at: Point) -> Result<Option<ControlInfo>> {
+        let (vx, vy, _, _) = virtual_screen();
+        let pt = windows::Win32::Foundation::POINT {
+            x: at.x + vx,
+            y: at.y + vy,
+        };
+        controls::in_time(move |r| r.at(pt))
+    }
+
+    fn focused_control(&self) -> Result<Option<ControlInfo>> {
+        controls::in_time(controls::Reader::focused)
     }
 
     fn focus_window(&self, id: u64) -> Result<()> {

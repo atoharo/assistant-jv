@@ -379,6 +379,8 @@ impl Runner {
                     x.person_said(&m);
                 }
                 self.pending.push(m);
+                // Saying something new to a paused task means: go on, with this.
+                self.paused = false;
                 Flow::Interrupt
             }
             Control::Stop(r) => Flow::Stop(r),
@@ -1456,4 +1458,45 @@ pub fn localize_outcome(
         _ => data,
     });
     o
+}
+
+#[cfg(test)]
+mod pause_tests {
+    use super::*;
+    use std::time::Duration;
+    use veilrig_core::mock::MockPlatform;
+    use veilrig_models::MockProvider;
+    use veilrig_models::mock::{ScriptedCall, Turn};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_message_wakes_a_paused_task() {
+        let turn = |text: &str, tool_calls| Turn {
+            text: text.into(),
+            tool_calls,
+        };
+        let wait = ScriptedCall {
+            name: "wait".into(),
+            input: serde_json::json!({"ms": 400}),
+        };
+        let provider = MockProvider::new(vec![turn("", vec![wait]), turn("finished", vec![])]);
+        let mut cfg = Config::default();
+        cfg.agent.show_overlay = false;
+        let s = Agent::new(
+            Arc::new(MockPlatform::new(100, 100)),
+            Arc::new(provider),
+            cfg,
+        )
+        .start("t", StartOptions::default());
+        s.pause();
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while s.state() != SessionState::Paused {
+            assert!(std::time::Instant::now() < end, "never paused");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        s.send_message("go on");
+        let r = tokio::time::timeout(Duration::from_secs(5), s.wait())
+            .await
+            .expect("still paused after a new message");
+        assert_eq!(r.state, SessionState::Finished);
+    }
 }

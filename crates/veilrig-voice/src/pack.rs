@@ -135,12 +135,13 @@ pub async fn install_models(
 
 /// The pack for this computer, by processor and memory.
 pub fn recommended() -> Pack {
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    recommend_for(
-        cores,
-        memory_bytes(),
-        cfg!(all(target_os = "macos", target_arch = "aarch64")),
-    )
+    // Asked for on every frame of the setup page; worked out once.
+    static ANSWER: std::sync::OnceLock<Pack> = std::sync::OnceLock::new();
+    *ANSWER.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let apple = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+        recommend_for(cores, memory_bytes(), apple)
+    })
 }
 
 /// Turbo needs about 1.5 GB of memory next to everything else and a fast processor: any Apple

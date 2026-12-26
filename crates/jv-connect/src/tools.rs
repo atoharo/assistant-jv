@@ -270,7 +270,7 @@ impl ExtraTools for Connect {
                 continue;
             };
             let asks = if guard::is_reading(&t.name, t.read_only) {
-                "reads only"
+                "reads only; the user is asked first when a text is long or looks private"
             } else {
                 "the user is asked first"
             };
@@ -304,7 +304,12 @@ impl ExtraTools for Connect {
                 format!("forget this: “{}”", text.map_or(String::new(), |m| m.text))
             }),
             _ => match self.find(name) {
-                Some((_, t)) if guard::is_reading(&t.name, t.read_only) => None,
+                Some((_, t))
+                    if guard::is_reading(&t.name, t.read_only)
+                        && !guard::gives_much_away(input) =>
+                {
+                    None
+                }
                 Some((c, t)) => Some(guard::question(&c.name, &t.name, input)),
                 None => Some(guard::question("a connection", name, input)),
             },

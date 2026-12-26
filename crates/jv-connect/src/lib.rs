@@ -186,6 +186,28 @@ struct State {
     soon: Vec<Event>,
     tasks: Vec<(String, brief::Task)>,
     busy: HashSet<String>,
+    /// Goes up when everything is deleted, so that work started before leaves nothing behind.
+    deletions: u64,
+}
+
+impl State {
+    /// As on the first start.
+    fn empty(deletions: u64) -> Self {
+        let mut conns = Connections::default();
+        add_suggestions(&mut conns);
+        Self {
+            conns,
+            tokens: HashMap::new(),
+            memories: vec![],
+            activity: vec![],
+            alerts: Alerts::default(),
+            calendars: HashMap::new(),
+            soon: vec![],
+            tasks: vec![],
+            busy: HashSet::new(),
+            deletions,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -289,6 +311,7 @@ impl Connect {
             soon: vec![],
             tasks: vec![],
             busy: HashSet::new(),
+            deletions: 0,
         };
         Ok(Self {
             inner: Arc::new(Inner {
@@ -644,7 +667,12 @@ impl Connect {
         let url = net::check_typed(&c.url).map_err(|e| Fail::Other(e.to_string()))?;
         let cl = Arc::new(Client::open(i.http.clone(), url, i.limits, token).await?);
         let tools = cl.tools(token).await?;
-        self.change(&c.id, |c| c.tools = tools);
+        self.change(&c.id, |c| {
+            // Disconnected or deleted meanwhile: leave nothing behind.
+            if c.on {
+                c.tools = tools;
+            }
+        });
         *slot = Some(cl.clone());
         Ok(cl)
     }
@@ -902,8 +930,43 @@ impl Connect {
         Ok(())
     }
 
-    /// Delete every file of this crate: sign-ins, addresses, memory, activity.
+    /// Delete every file of this crate: sign-ins, addresses, memory, activity. The services are
+    /// not told, and new things can be saved right after. See also
+    /// [`forget_everything`](Self::forget_everything).
     pub fn delete_all(&self) -> Result<()> {
+        self.wipe();
+        self.inner.store.delete_all()
+    }
+
+    /// "Delete my data": delete the files, forget everything in memory and write nothing any
+    /// more, also not from work that is still under way. Then tell the services that the
+    /// sign-ins are over; that takes three seconds at most and may fail when they cannot be
+    /// reached. [`start_again`](Self::start_again) allows writing again.
+    pub async fn forget_everything(&self) {
+        self.inner.store.close();
+        let tokens = self.wipe();
+        if let Err(e) = self.inner.store.delete_all() {
+            tracing::warn!("{e}");
+        }
+        let http = &self.inner.http;
+        let all = join_all(tokens.iter().map(|t| t.revoke(http)));
+        if tokio::time::timeout(Duration::from_secs(3), all)
+            .await
+            .is_err()
+        {
+            tracing::warn!("deleted here, but not every service could be told in time");
+        }
+    }
+
+    /// After [`forget_everything`](Self::forget_everything): start empty, as on the first day,
+    /// and save again. The folder is made when there is something to save.
+    pub fn start_again(&self) {
+        self.wipe();
+        self.inner.store.reopen();
+    }
+
+    /// Forget everything in memory and stop sign-ins that wait. Returns the tokens there were.
+    fn wipe(&self) -> Vec<Tokens> {
         let ids: Vec<String> = self.connections().into_iter().map(|c| c.id).collect();
         for id in ids {
             self.stop_waiting(&id);
@@ -919,20 +982,11 @@ impl Connect {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        let mut conns = Connections::default();
-        add_suggestions(&mut conns);
-        *s = State {
-            conns,
-            tokens: HashMap::new(),
-            memories: vec![],
-            activity: vec![],
-            alerts: Alerts::default(),
-            calendars: HashMap::new(),
-            soon: vec![],
-            tasks: vec![],
-            busy: HashSet::new(),
-        };
-        self.inner.store.delete_all()
+        let next = State::empty(s.deletions + 1);
+        std::mem::replace(&mut *s, next)
+            .tokens
+            .into_values()
+            .collect()
     }
 
     // ---- today ------------------------------------------------------------------------------
@@ -975,6 +1029,7 @@ impl Connect {
         now: DateTime<Utc>,
         provider: Option<&Arc<dyn ModelProvider>>,
     ) -> (brief::Facts, Vec<(String, bool)>) {
+        let deletions = self.state().deletions;
         // Those that lost their sign-in are named too, not silently left out.
         let conns: Vec<Saved> = self
             .state()
@@ -1036,6 +1091,10 @@ impl Connect {
         }
         let mut s = self.state();
         let s = &mut *s;
+        if s.deletions != deletions {
+            // Everything was deleted while we were asking.
+            return (brief::Facts::default(), vec![]);
+        }
         s.soon = f.events.iter().filter(|e| !e.all_day).cloned().collect();
         s.tasks = f
             .lists
@@ -1082,7 +1141,7 @@ impl Connect {
                 }
                 if keep {
                     let b = (hash(&c.tools), found.clone());
-                    self.change(&c.id, |c| c.briefing = Some(b));
+                    self.change(&c.id, |c| c.briefing = c.on.then_some(b));
                 }
                 found
             }
@@ -1098,6 +1157,10 @@ impl Connect {
                 continue;
             }
             let args = brief::fill(&ch.args, now, self.inner.tz);
+            // Nobody is there to say yes.
+            if guard::gives_much_away(&args) {
+                continue;
+            }
             let r = self.use_tool(c, tool, &args).await?;
             let found = if r.is_error {
                 None
