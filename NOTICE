@@ -1,0 +1,39 @@
+Assistant JV
+Copyright (c) 2026 Assistant JV contributors
+Licensed under the MIT License (see LICENSE).
+
+This product is an independent project. It is not affiliated with, endorsed by or sponsored by any
+company or project named below. The full list and licence texts are in legal/THIRD_PARTY.md.
+
+Built on
+  Veilrig, Copyright (c) 2026 Veilrig contributors. MIT License.
+  https://github.com/Samad126/veilrig
+
+Speech engine, inside the app
+  sherpa-onnx, by Xiaomi Corp. and the k2-fsa project. Apache License 2.0.
+  https://github.com/k2-fsa/sherpa-onnx
+  ONNX Runtime, Copyright (c) Microsoft Corporation. MIT License.
+  https://github.com/microsoft/onnxruntime
+  (Other work inside it: legal/ONNXRUNTIME_NOTICES.txt)
+  Eigen, Mozilla Public License 2.0, used unchanged. Source: https://gitlab.com/libeigen/eigen
+  OpenFst, Copyright 2005-2026 Google LLC. Apache License 2.0.
+
+Voice, downloaded when the person agrees
+  Kokoro-82M, by hexgrad. Apache License 2.0. https://huggingface.co/hexgrad/Kokoro-82M
+  Its training data includes Koniwa "tnc" (CC BY 3.0, https://github.com/koniwa/koniwa) and
+  SIWIS (CC BY 4.0, https://datashare.ed.ac.uk/handle/10283/2353).
+  English pronunciation lists from misaki, by hexgrad. Apache License 2.0.
+  https://github.com/hexgrad/misaki
+
+Speech to text, downloaded when the person agrees
+  Moonshine (English models), Copyright (c) 2025 Useful Sensors, Inc. (dba Moonshine AI). MIT License.
+  https://github.com/moonshine-ai/moonshine
+  Whisper, Copyright (c) 2022 OpenAI. MIT License. https://github.com/openai/whisper
+
+Interface
+  egui and eframe, by Emil Ernerfeldt and contributors. MIT or Apache License 2.0.
+  https://github.com/emilk/egui
+  Saira font, Copyright 2020 The Saira Project Authors. SIL Open Font License 1.1.
+  https://github.com/Omnibus-Type/Saira
+
+And many Rust crates, listed with their licences in legal/THIRD_PARTY.md.

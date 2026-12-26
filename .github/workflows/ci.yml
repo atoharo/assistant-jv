@@ -1,0 +1,72 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - run: sudo apt-get update && sudo apt-get install -y xserver-xephyr xvfb x11-utils pkg-config libasound2-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: xvfb-run -a -s "-screen 0 1280x800x24" cargo test --workspace --locked
+
+  # macOS and Windows: everything must build, and the logic that does not need a real desktop is
+  # tested. (The end-to-end tests of the veilrig crates drive an X server and run in the job above.)
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --locked -p jv-chatgpt -p jv-speak -p jv-connect -p jv-app
+      - run: cargo test --locked -p veilrig-core -p veilrig-agent -p veilrig-models
+      # The others: only their unit tests.
+      - run: cargo test --locked --lib -p veilrig-platform -p veilrig-voice
+
+  legal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The legal files are there and carry the version the app asks people to accept
+        run: |
+          version=$(sed -n 's/.*TERMS_VERSION: &str = "\(.*\)";.*/\1/p' crates/jv-app/src/contract.rs)
+          test -n "$version"
+          for f in TERMS PRIVACY DISCLAIMER; do
+            grep -q "^Version $version" "legal/$f.md" || { echo "legal/$f.md does not say: Version $version"; exit 1; }
+          done
+          for f in LICENSE NOTICE legal/THIRD_PARTY.md legal/ONNXRUNTIME_NOTICES.txt; do test -s "$f"; done
+          python3 packaging/windows/terms-rtf.py legal/TERMS.md /tmp/terms.rtf

@@ -1,0 +1,19 @@
+## Part 3. Rust crates inside the app
+
+{{#each overview}}
+- {{{name}}} (`{{id}}`): {{count}}
+{{/each}}
+
+{{#each licenses}}
+### {{{name}}}
+
+Used by:
+{{#each used_by}}
+- {{crate.name}} {{crate.version}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+
+```text
+{{{text}}}
+```
+
+{{/each}}

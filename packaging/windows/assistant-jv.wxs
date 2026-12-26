@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Assistant JV for Windows: installs assistant-jv.exe, the legal texts and a Start-menu shortcut.
+  The licence page shows legal/TERMS.md, turned into RTF by packaging/windows/terms-rtf.py.
+
+  Build (WiX 5, from the repository root, on Windows):
+    python packaging\windows\terms-rtf.py legal\TERMS.md terms.rtf
+    wix extension add -g WixToolset.UI.wixext/5.0.2
+    wix build -arch x64 -ext WixToolset.UI.wixext -d Version=1.0.0 -d SourceDir=target\release
+              -d Root=. -d TermsRtf=terms.rtf packaging\windows\assistant-jv.wxs -o Assistant-JV.msi
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="Assistant JV" Manufacturer="Assistant JV contributors" Version="$(Version)"
+           UpgradeCode="F4ED7503-36EF-4AAD-9325-0598E1CAB32E" Scope="perMachine" Compressed="yes">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Assistant JV is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="AppIcon" SourceFile="$(Root)\packaging\icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/atoharo/assistant-jv" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/atoharo/assistant-jv/issues" />
+
+    <!-- Welcome, terms, folder, install. -->
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(TermsRtf)" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Assistant JV">
+        <Component Id="AppExe" Bitness="always64">
+          <File Id="AssistantJvExe" Source="$(SourceDir)\assistant-jv.exe" KeyPath="yes">
+            <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="Assistant JV"
+                      WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" Advertise="yes" />
+          </File>
+        </Component>
+        <!-- Installed as .txt, so a double click opens them. -->
+        <Directory Id="LEGALFOLDER" Name="Legal">
+          <Component Id="LegalLicense" Bitness="always64">
+            <File Source="$(Root)\LICENSE" Name="LICENSE.txt" KeyPath="yes" />
+          </Component>
+          <Component Id="LegalNotice" Bitness="always64">
+            <File Source="$(Root)\NOTICE" Name="NOTICE.txt" KeyPath="yes" />
+          </Component>
+          <Component Id="LegalTerms" Bitness="always64">
+            <File Source="$(Root)\legal\TERMS.md" Name="TERMS.txt" KeyPath="yes" />
+          </Component>
+          <Component Id="LegalPrivacy" Bitness="always64">
+            <File Source="$(Root)\legal\PRIVACY.md" Name="PRIVACY.txt" KeyPath="yes" />
+          </Component>
+          <Component Id="LegalDisclaimer" Bitness="always64">
+            <File Source="$(Root)\legal\DISCLAIMER.md" Name="DISCLAIMER.txt" KeyPath="yes" />
+          </Component>
+          <Component Id="LegalThirdParty" Bitness="always64">
+            <File Source="$(Root)\legal\THIRD_PARTY.md" Name="THIRD_PARTY.txt" KeyPath="yes" />
+          </Component>
+          <Component Id="LegalOnnxRuntime" Bitness="always64">
+            <File Source="$(Root)\legal\ONNXRUNTIME_NOTICES.txt" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="Assistant JV" Level="1">
+      <ComponentRef Id="AppExe" />
+      <ComponentRef Id="LegalLicense" />
+      <ComponentRef Id="LegalNotice" />
+      <ComponentRef Id="LegalTerms" />
+      <ComponentRef Id="LegalPrivacy" />
+      <ComponentRef Id="LegalDisclaimer" />
+      <ComponentRef Id="LegalThirdParty" />
+      <ComponentRef Id="LegalOnnxRuntime" />
+    </Feature>
+  </Package>
+</Wix>

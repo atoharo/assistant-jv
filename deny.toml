@@ -1,0 +1,56 @@
+# cargo-deny: which licences, sources and advisories the app may depend on.
+#   cargo deny --manifest-path crates/jv-app/Cargo.toml check
+# See legal/THIRD_PARTY.md for the full list of what is shipped.
+
+[graph]
+# The systems the app is released for.
+targets = [
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+  "x86_64-pc-windows-msvc",
+]
+
+[licenses]
+confidence-threshold = 0.9
+# Only licences that allow the app to be given away under MIT with its notices.
+# No GPL, LGPL-only, AGPL, SSPL, non-commercial or unknown licence is accepted.
+allow = [
+  "MIT",
+  "MIT-0",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "0BSD",
+  "BSL-1.0",
+  "CC0-1.0",
+  "Unlicense",
+  "Unicode-3.0",
+  "bzip2-1.0.6",
+  # Data, not code: the list of root certificates in webpki-roots.
+  "CDLA-Permissive-2.0",
+  # Applies file by file: changes to those files must stay MPL, the rest of the app is not
+  # affected. We do not change such files, and THIRD_PARTY.md says where their source is.
+  "MPL-2.0",
+  # Fonts bundled by egui (Hack, Noto Emoji, Ubuntu Light) and by the app (Saira).
+  "OFL-1.1",
+  "Ubuntu-font-1.0",
+]
+# Licences on the list that no crate uses today are fine.
+unused-allowed-license = "allow"
+[licenses.private]
+ignore = false
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
+[advisories]
+yanked = "warn"

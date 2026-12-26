@@ -1,0 +1,645 @@
+//! Hands-free listening with a name: what is acted on, what is ignored without a trace, and how
+//! little is recognised to find out. No microphone and no speech model: the "speech" is tones of
+//! different lengths and the recogniser is a script.
+
+use serde_json::json;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use veilrig_agent::Agent;
+use veilrig_core::action::Action;
+use veilrig_core::audio::{Pcm, Quick, SAMPLE_RATE, Stt, Tts, VoiceCommand};
+use veilrig_core::config::{BargeIn, Config, SpeedProfile, VoiceConfig};
+use veilrig_core::confirm::ConfirmBroker;
+use veilrig_core::event::{Event, SessionState};
+use veilrig_core::executor::Confirmer;
+use veilrig_core::mock::MockPlatform;
+use veilrig_models::MockProvider;
+use veilrig_models::mock::{ScriptedCall, Turn};
+use veilrig_voice::{Speaker, VoiceController, VoiceEvent};
+
+/// Says the next line of its script for every utterance; short clips get the quick line.
+struct Script {
+    lines: Vec<(&'static str, &'static str)>,
+    /// Utterances so far: every one is first checked for speech.
+    heard: AtomicUsize,
+    kind: Quick,
+    quick: AtomicUsize,
+    full: AtomicUsize,
+    speech: bool,
+    broken: bool,
+}
+
+impl Script {
+    /// `(what the quick look writes, what the good model writes)` per utterance.
+    fn new(lines: &[(&'static str, &'static str)]) -> Arc<Self> {
+        Arc::new(Self::of(lines))
+    }
+    fn of(lines: &[(&'static str, &'static str)]) -> Self {
+        Self {
+            lines: lines.to_vec(),
+            heard: AtomicUsize::new(0),
+            kind: Quick::Separate,
+            quick: AtomicUsize::new(0),
+            full: AtomicUsize::new(0),
+            speech: true,
+            broken: false,
+        }
+    }
+    fn same(lines: &[&'static str]) -> Arc<Self> {
+        Self::new(&lines.iter().map(|l| (*l, *l)).collect::<Vec<_>>())
+    }
+    fn line(&self) -> (&'static str, &'static str) {
+        let n = self.heard.load(Ordering::SeqCst).saturating_sub(1);
+        self.lines.get(n).copied().unwrap_or(("", ""))
+    }
+    fn looks(&self) -> (usize, usize) {
+        (
+            self.quick.load(Ordering::SeqCst),
+            self.full.load(Ordering::SeqCst),
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl Stt for Script {
+    fn name(&self) -> &str {
+        "script"
+    }
+    async fn transcribe(&self, _: &Pcm) -> veilrig_core::Result<String> {
+        self.full.fetch_add(1, Ordering::SeqCst);
+        if self.broken {
+            return Err(veilrig_core::Error::Config(
+                "/secret/path/x.onnx is missing".into(),
+            ));
+        }
+        Ok(self.line().1.into())
+    }
+    fn quick(&self) -> Quick {
+        self.kind
+    }
+    async fn transcribe_quick(&self, p: &Pcm) -> veilrig_core::Result<String> {
+        assert!(
+            p.duration_ms() <= 3_600,
+            "a quick look is short: {}",
+            p.duration_ms()
+        );
+        self.quick.fetch_add(1, Ordering::SeqCst);
+        Ok(self.line().0.into())
+    }
+    async fn is_speech(&self, _: &Pcm) -> bool {
+        self.heard.fetch_add(1, Ordering::SeqCst);
+        self.speech
+    }
+}
+
+fn tone(ms: u32) -> Vec<i16> {
+    (0..(SAMPLE_RATE * ms / 1000))
+        .map(|i| (6000.0 * (i as f64 * 0.1178).sin()) as i16)
+        .collect()
+}
+fn silence(ms: u32) -> Vec<i16> {
+    vec![0; (SAMPLE_RATE * ms / 1000) as usize]
+}
+/// One utterance of `ms`, with room around it.
+fn say(ms: u32) -> Vec<i16> {
+    let mut a = silence(300);
+    a.extend(tone(ms));
+    a.extend(silence(900));
+    a
+}
+
+fn agent(turns: usize) -> (Agent, Arc<MockProvider>) {
+    let turn = |name: &str, input| Turn {
+        text: String::new(),
+        tool_calls: vec![ScriptedCall {
+            name: name.into(),
+            input,
+        }],
+    };
+    let provider = Arc::new(MockProvider::new(
+        (0..turns)
+            .map(|_| turn("done", json!({"summary": "ok"})))
+            .collect(),
+    ));
+    (with(provider.clone()), provider)
+}
+/// An agent that works for ten seconds on whatever it is given.
+fn slow_agent() -> Agent {
+    let wait = |_| Turn {
+        text: String::new(),
+        tool_calls: vec![ScriptedCall {
+            name: "wait".into(),
+            input: json!({"ms": 10000}),
+        }],
+    };
+    with(Arc::new(MockProvider::new((0..5).map(wait).collect())))
+}
+fn with(p: Arc<MockProvider>) -> Agent {
+    let mut cfg = Config::default();
+    cfg.agent.speed = SpeedProfile::Fastest;
+    cfg.agent.mouse_speed = 0.0;
+    cfg.agent.show_overlay = false;
+    Agent::new(Arc::new(MockPlatform::new(100, 100)), p, cfg)
+}
+
+fn cfg() -> VoiceConfig {
+    VoiceConfig {
+        wake_words: vec!["JV".into()],
+        ..Default::default()
+    }
+}
+
+struct Outcome {
+    session: Option<veilrig_agent::Session>,
+    events: Vec<VoiceEvent>,
+}
+
+impl Outcome {
+    /// Everything except the "listening" and "someone talks" markers.
+    fn told(&self) -> Vec<&VoiceEvent> {
+        self.events
+            .iter()
+            .filter(|e| !matches!(e, VoiceEvent::Listening { .. } | VoiceEvent::SpeechStart))
+            .collect()
+    }
+    fn requests(&self) -> Vec<&str> {
+        self.events
+            .iter()
+            .filter_map(|e| match e {
+                VoiceEvent::Transcript(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// Feed the parts one after the other, pausing `ms` of real time after each.
+async fn run(c: VoiceController, parts: Vec<(Vec<i16>, u64)>) -> Outcome {
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        for (audio, pause) in parts {
+            for c in audio.chunks(320) {
+                let _ = tx.send(c.to_vec());
+                tokio::time::sleep(Duration::from_micros(400)).await;
+            }
+            // Keep the loop turning like a real microphone does.
+            for _ in 0..pause / 20 {
+                let _ = tx.send(vec![1; 320]);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    });
+    let (etx, mut erx) = mpsc::unbounded_channel();
+    let session = tokio::time::timeout(Duration::from_secs(30), c.run(rx, etx))
+        .await
+        .expect("voice loop hung");
+    let mut events = vec![];
+    while let Ok(e) = erx.try_recv() {
+        events.push(e);
+    }
+    Outcome { session, events }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_by_name_starts_a_task_without_the_name() {
+    let (ag, provider) = agent(1);
+    let stt = Script::same(&["Hey JV, find the invoice from March."]);
+    let o = run(
+        VoiceController::new(ag, stt.clone(), cfg()),
+        vec![(say(1800), 0)],
+    )
+    .await;
+    assert_eq!(o.requests(), ["find the invoice from March."]);
+    assert_eq!(
+        o.session.unwrap().wait().await.state,
+        SessionState::Finished
+    );
+    assert_eq!(provider.requests().len(), 1);
+    assert_eq!(o.events[0], VoiceEvent::Listening { follow_up: false });
+    assert!(o.events.contains(&VoiceEvent::SpeechStart));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn other_talk_is_dropped_without_a_trace_and_without_the_big_model() {
+    let private = "I told the doctor about it yesterday";
+    for text in [
+        private,
+        "open the window it is hot in here",
+        "please close the door",
+    ] {
+        let (ag, provider) = agent(1);
+        let stt = Script::same(&[text]);
+        let o = run(
+            VoiceController::new(ag, stt.clone(), cfg()),
+            vec![(say(1500), 0)],
+        )
+        .await;
+        assert!(
+            o.session.is_none() && provider.requests().is_empty(),
+            "{text}"
+        );
+        assert_eq!(o.told(), [&VoiceEvent::Ignored(String::new())], "{text}");
+        assert!(
+            !format!("{:?}", o.events).contains(text),
+            "no words of it in any event"
+        );
+        assert_eq!(stt.looks(), (1, 0), "one quick look, never the good model");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn long_talk_costs_two_short_looks_and_very_long_talk_one() {
+    for (ms, quick) in [(6_000, 2), (13_000, 1)] {
+        let (ag, _) = agent(1);
+        let stt = Script::same(&["so the traffic was bad all morning"]);
+        // Even tones become "the room", so this one swings like a voice does.
+        let mut audio = silence(300);
+        for k in 0..ms / 250 {
+            audio.extend(
+                tone(190)
+                    .iter()
+                    .map(|s| (f32::from(*s) * (0.4 + 0.15 * (k % 5) as f32)) as i16),
+            );
+            audio.extend(silence(60));
+        }
+        audio.extend(silence(900));
+        let o = run(
+            VoiceController::new(ag, stt.clone(), cfg()),
+            vec![(audio, 0)],
+        )
+        .await;
+        assert_eq!(o.told(), [&VoiceEvent::Ignored(String::new())]);
+        assert_eq!(stt.looks(), (quick, 0), "{ms}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sounds_that_are_not_speech_are_never_recognised() {
+    let (ag, _) = agent(1);
+    let stt = Arc::new(Script {
+        speech: false,
+        ..Script::of(&[("JV open Chrome", "JV open Chrome")])
+    });
+    let o = run(
+        VoiceController::new(ag, stt.clone(), cfg()),
+        vec![(say(1500), 0)],
+    )
+    .await;
+    assert!(o.session.is_none());
+    assert_eq!(stt.looks(), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_name_alone_calls_and_the_next_sentence_needs_no_name() {
+    let (ag, _) = agent(1);
+    let stt = Script::same(&["JV?", "yung pangalawa, buksan mo"]);
+    let o = run(
+        VoiceController::new(ag, stt.clone(), cfg()),
+        vec![(say(600), 200), (say(1500), 0)],
+    )
+    .await;
+    assert!(o.events.contains(&VoiceEvent::Called));
+    assert!(
+        o.events
+            .contains(&VoiceEvent::Listening { follow_up: true })
+    );
+    assert_eq!(o.requests(), ["yung pangalawa, buksan mo"]);
+    assert!(o.session.is_some());
+    assert_eq!(stt.looks().1, 1, "the name alone needs only the quick look");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_follow_up_window_closes_and_thanks_are_not_a_request() {
+    let c = VoiceConfig {
+        follow_up_secs: 1,
+        ..cfg()
+    };
+    let (ag, _) = agent(1);
+    let stt = Script::same(&["JV", "salamat", "make it bigger"]);
+    let o = run(
+        VoiceController::new(ag, stt, c),
+        vec![(say(600), 100), (say(700), 1400), (say(900), 0)],
+    )
+    .await;
+    assert!(o.session.is_none(), "{:?}", o.events);
+    assert!(o.requests().is_empty());
+    let windows: Vec<bool> = o
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            VoiceEvent::Listening { follow_up } => Some(*follow_up),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        (windows.first(), windows.last()),
+        (Some(&false), Some(&false)),
+        "{windows:?}"
+    );
+    assert!(windows.contains(&true));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_app_can_take_a_request_itself() {
+    let (ag, provider) = agent(1);
+    let taken = Arc::new(Mutex::new(vec![]));
+    let t = taken.clone();
+    let stt = Script::same(&["JV, ano ang plan natin today?", "and tomorrow?"]);
+    let c = VoiceController::new(ag, stt, cfg()).on_request(move |r| {
+        t.lock().unwrap().push(r.to_string());
+        veilrig_core::grammar::asks_for_today(r)
+    });
+    let o = run(c, vec![(say(1500), 200), (say(900), 0)]).await;
+    assert_eq!(
+        *taken.lock().unwrap(),
+        ["ano ang plan natin today?", "and tomorrow?"]
+    );
+    assert!(o.events.contains(&VoiceEvent::Handled));
+    let started = o
+        .events
+        .iter()
+        .filter(|e| matches!(e, VoiceEvent::SessionStarted { .. }))
+        .count();
+    assert_eq!(started, 1, "only the one the app did not take");
+    o.session.unwrap().wait().await;
+    assert_eq!(provider.requests().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn while_he_works_only_the_name_or_a_stop_reaches_him() {
+    let c = VoiceConfig {
+        follow_up_secs: 0,
+        ..cfg()
+    };
+    // Talk in the room does not steer; "JV, ..." does; a bare "tama na" stops.
+    let stt = Script::same(&[
+        "JV, do the long thing",
+        "let's have lunch at noon",
+        "JV, use the blue one",
+        "tama na",
+    ]);
+    let parts = vec![
+        (say(1500), 200),
+        (say(1300), 100),
+        (say(1300), 100),
+        (say(700), 100),
+    ];
+    let o = run(VoiceController::new(slow_agent(), stt, c), parts).await;
+    let s = o.session.unwrap();
+    assert_eq!(s.wait().await.state, SessionState::Stopped);
+    let steered: Vec<String> = s
+        .events()
+        .iter()
+        .filter_map(|e| match e {
+            Event::UserMessage { text } if text.contains("correction") => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        steered,
+        ["Previous request: do the long thing; correction: use the blue one"]
+    );
+    assert!(o.events.contains(&VoiceEvent::Command(VoiceCommand::Stop)));
+    assert!(!format!("{:?}", o.events).contains("lunch"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_good_model_may_misspell_a_name_the_quick_look_heard() {
+    let (ag, _) = agent(1);
+    let stt = Script::new(&[("JV, open the report", "Jobie, find the report")]);
+    let o = run(VoiceController::new(ag, stt, cfg()), vec![(say(1500), 0)]).await;
+    assert_eq!(o.requests(), ["find the report"]);
+}
+
+// ---- answering a question ---------------------------------------------------------------------
+
+/// Ask, say `text`, and return the answer that was given (if any) with the events.
+async fn asked(text: &'static str) -> (Option<bool>, Outcome) {
+    let b = Arc::new(ConfirmBroker::new(Duration::from_secs(20)));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let b2 = b.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(b2.confirm(&Action::Type { text: "x".into() }, "this sends the email"));
+    });
+    while b.pending().is_none() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (ag, _) = agent(1);
+    let c = VoiceController::new(ag, Script::same(&[text]), cfg()).with_confirms(b.clone());
+    let o = run(c, vec![(say(900), 0)]).await;
+    let answer = rx.recv_timeout(Duration::from_millis(300)).ok();
+    b.resolve(false);
+    (answer, o)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn yes_and_no_need_no_name_and_nothing_else_answers() {
+    for t in ["Oo, sige.", "Ipadala mo na.", "Yes.", "JV, go ahead."] {
+        let (a, o) = asked(t).await;
+        assert_eq!(a, Some(true), "{t}");
+        assert!(
+            o.events.contains(&VoiceEvent::Answered(true)) && o.session.is_none(),
+            "{t}"
+        );
+    }
+    for t in ["Huwag.", "not yet", "Mamaya na.", "JV, no."] {
+        assert_eq!(asked(t).await.0, Some(false), "{t}");
+    }
+    for t in [
+        "oo pero teka",
+        "Okay...",
+        "yes sir that is what he said",
+        "kumain ka na ba",
+    ] {
+        let (a, o) = asked(t).await;
+        assert_eq!(a, None, "{t}");
+        assert!(o.session.is_none(), "{t}: and it is not a task either");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_that_began_before_the_question_does_not_answer_it() {
+    let b = Arc::new(ConfirmBroker::new(Duration::from_secs(20)));
+    let (ag, _) = agent(1);
+    let c = VoiceController::new(ag, Script::same(&["yes"]), cfg()).with_confirms(b.clone());
+    let b2 = b.clone();
+    let asker = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(250)).await; // in the middle of the sentence
+        tokio::task::spawn_blocking(move || {
+            b2.confirm(&Action::Type { text: "x".into() }, "this pays")
+        })
+        .await
+    });
+    let mut audio = silence(100);
+    audio.extend(tone(4000));
+    audio.extend(silence(900));
+    let o = run(c, vec![(audio, 300)]).await;
+    assert!(
+        !o.events
+            .iter()
+            .any(|e| matches!(e, VoiceEvent::Answered(_))),
+        "{:?}",
+        o.events
+    );
+    assert!(b.pending().is_some(), "still waiting");
+    b.resolve(false);
+    let _ = asker.await;
+}
+
+// ---- while he talks ---------------------------------------------------------------------------
+
+struct Slow;
+#[async_trait::async_trait]
+impl Tts for Slow {
+    fn name(&self) -> &str {
+        "slow"
+    }
+    async fn speak(&self, _: &str) -> veilrig_core::Result<()> {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        Ok(())
+    }
+}
+
+async fn over_his_voice(heard: &'static str, mode: BargeIn, ms: u32) -> (Outcome, bool) {
+    let speaker = Arc::new(Speaker::new(Arc::new(Slow), 500));
+    speaker.say("Here is the plan for today. To interrupt me you can say stop.");
+    let (ag, _) = agent(1);
+    let c = VoiceConfig {
+        barge_in: mode,
+        ..cfg()
+    };
+    let c = VoiceController::new(ag, Script::same(&[heard, heard, heard]), c)
+        .with_speaker(speaker.clone());
+    let o = run(c, vec![(say(ms), 100)]).await;
+    let still = speaker.is_speaking();
+    speaker.stop();
+    (o, still)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_name_and_stop_interrupt_him() {
+    for t in ["JV, stop.", "Tama na, JV.", "JV, teka lang"] {
+        let (o, still) = over_his_voice(t, BargeIn::Auto, 900).await;
+        assert!(!still, "{t}");
+        assert!(
+            o.events.contains(&VoiceEvent::BargeIn)
+                && o.events.contains(&VoiceEvent::Command(VoiceCommand::Stop)),
+            "{t}: {:?}",
+            o.events
+        );
+    }
+    for t in ["stop", "you can say stop", "let us go now", "yes"] {
+        let (o, still) = over_his_voice(t, BargeIn::Auto, 900).await;
+        assert!(still, "{t} must not cut him off");
+        assert!(
+            o.session.is_none() && !o.events.contains(&VoiceEvent::BargeIn),
+            "{t}"
+        );
+    }
+    // Half-duplex (the default): the microphone is not listened to at all.
+    let (o, still) = over_his_voice("JV, stop.", BargeIn::Off, 900).await;
+    assert!(still && !o.events.contains(&VoiceEvent::SpeechStart));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn he_can_be_stopped_although_his_own_voice_never_pauses() {
+    // The room is loud for 3.5 s without a gap: the utterance has not ended when he must stop.
+    let speaker = Arc::new(Speaker::new(Arc::new(Slow), 500));
+    speaker.say("A long story about many things.");
+    let (ag, _) = agent(1);
+    let c = VoiceConfig {
+        barge_in: BargeIn::Auto,
+        ..cfg()
+    };
+    let c = VoiceController::new(ag, Script::new(&[("many things JV stop", "")]), c)
+        .with_speaker(speaker.clone());
+    let mut audio = silence(200);
+    audio.extend(tone(3500));
+    let o = run(c, vec![(audio, 100)]).await;
+    assert!(o.events.contains(&VoiceEvent::BargeIn), "{:?}", o.events);
+    assert!(!speaker.is_speaking());
+}
+
+// ---- trouble ----------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gap_in_the_microphone_drops_what_was_half_said() {
+    let (ag, _) = agent(1);
+    let stt = Script::same(&["JV open the report"]);
+    let mut half = silence(300);
+    half.extend(tone(800));
+    let (tx, rx) = mpsc::unbounded_channel();
+    for c in half.chunks(320) {
+        tx.send(c.to_vec()).unwrap();
+    }
+    tx.send(vec![]).unwrap(); // muted, or unplugged
+    for c in silence(1500).chunks(320) {
+        tx.send(c.to_vec()).unwrap();
+    }
+    drop(tx);
+    let (etx, _erx) = mpsc::unbounded_channel();
+    assert!(
+        VoiceController::new(ag, stt.clone(), cfg())
+            .run(rx, etx)
+            .await
+            .is_none()
+    );
+    assert_eq!(stt.looks(), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn problems_are_told_in_plain_words() {
+    let (ag, _) = agent(1);
+    let o = run(
+        VoiceController::new(ag, Script::same(&[]), cfg()),
+        vec![(silence(5200), 0)],
+    )
+    .await;
+    let errors: Vec<&VoiceEvent> = o.told();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        matches!(errors[0], VoiceEvent::Error(e) if e.contains("no sound") && e.contains("privacy settings"))
+    );
+    // One real sample is enough to know the microphone works.
+    let (ag, _) = agent(1);
+    let mut a = silence(5200);
+    a[100] = 2;
+    let o = run(
+        VoiceController::new(ag, Script::same(&[]), cfg()),
+        vec![(a, 0)],
+    )
+    .await;
+    assert!(o.told().is_empty());
+
+    let (ag, _) = agent(1);
+    let stt = Arc::new(Script {
+        broken: true,
+        ..Script::of(&[("JV open", "")])
+    });
+    let o = run(VoiceController::new(ag, stt, cfg()), vec![(say(900), 0)]).await;
+    assert!(
+        matches!(o.told()[..], [VoiceEvent::Error(e)] if e.contains("download the speech pack") && !e.contains("secret")),
+        "{:?}",
+        o.events
+    );
+}
+
+#[test]
+fn the_voice_loop_can_be_spawned() {
+    fn send<T: Send>(_: &T) {}
+    let (ag, _) = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(async { agent(1) });
+    let c = VoiceController::new(ag, Script::same(&[]), cfg());
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let (etx, _erx) = mpsc::unbounded_channel();
+    let f = c.run(rx, etx);
+    send(&f);
+    send(&veilrig_voice::pack::install(
+        veilrig_voice::pack::Pack::Light,
+        std::path::Path::new("x"),
+        &|_, _| {},
+    ));
+}

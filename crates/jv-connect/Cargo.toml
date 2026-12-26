@@ -1,0 +1,36 @@
+[package]
+name = "jv-connect"
+description = "Assistant JV: connections to MCP servers, local memory and the daily briefing"
+version = "1.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+veilrig-core.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10"
+futures.workspace = true
+iana-time-zone = "0.1"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+rrule = "0.14"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+tokio = { workspace = true, features = ["net"] }
+tracing.workspace = true
+url = "2"
+uuid.workspace = true
+webbrowser = "1"
+
+[dev-dependencies]
+axum = "0.8"
+veilrig-agent.workspace = true
+veilrig-models.workspace = true
+
+[lints]
+workspace = true

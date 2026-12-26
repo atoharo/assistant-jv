@@ -1,0 +1,234 @@
+# Builds the installers for macOS and Windows and attaches them to a DRAFT GitHub release.
+#
+#   git tag v1.0.0 && git push origin v1.0.0          # a release
+#   git tag v1.0.1-rc1 && git push origin v1.0.1-rc1  # a pre-release
+#
+# The tag must match the version in crates/jv-app/Cargo.toml. The app sees a new version only after
+# someone publishes the draft. Run this by hand from the Actions tab to build without a release.
+#
+# Signing is optional. Without these secrets the macOS app is only ad-hoc signed and people have to
+# allow it in System Settings. The Windows installer is not signed.
+#   APPLE_CERTIFICATE (base64 .p12), APPLE_CERTIFICATE_PASSWORD, APPLE_ID, APPLE_TEAM_ID,
+#   APPLE_APP_PASSWORD  (sign with Developer ID, notarize and staple)
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # The version, and the licence texts of exactly the crates in this build.
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      msi: ${{ steps.v.outputs.msi }}
+    env:
+      CARGO_ABOUT_VERSION: 0.9.3
+      CARGO_ABOUT_SHA256: 3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: v
+        name: Version
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/jv-app/Cargo.toml | head -1)
+          test -n "$v"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            tag="${GITHUB_REF_NAME#v}"
+            # An -rc tag may be put on the version it leads to.
+            if [ "${tag%%-*}" != "${v%%-*}" ]; then
+              echo "The tag says $tag but crates/jv-app/Cargo.toml says $v"; exit 1
+            fi
+            v="$tag"
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          # An MSI version is numbers only: 1.2.3-rc1 becomes 1.2.3.
+          echo "msi=${v%%-*}" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+      - name: Licences of everything inside
+        run: |
+          name="cargo-about-$CARGO_ABOUT_VERSION-x86_64-unknown-linux-musl"
+          cd "$RUNNER_TEMP"
+          curl -sSfLO "https://github.com/EmbarkStudios/cargo-about/releases/download/$CARGO_ABOUT_VERSION/$name.tar.gz"
+          echo "$CARGO_ABOUT_SHA256  $name.tar.gz" | sha256sum -c -
+          tar xzf "$name.tar.gz"
+          cd "$GITHUB_WORKSPACE"
+          CARGO_ABOUT="$RUNNER_TEMP/$name/cargo-about" scripts/third-party.sh
+          python3 packaging/windows/terms-rtf.py legal/TERMS.md terms.rtf
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: crates/jv-app/Cargo.toml
+          command: check licenses sources
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: legal
+          path: |
+            legal/THIRD_PARTY.md
+            terms.rtf
+          if-no-files-found: error
+
+  macos:
+    needs: prepare
+    runs-on: macos-15
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: legal
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-macos
+      - name: Build for both chips
+        run: |
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "$t" -p jv-app
+          done
+          mkdir universal
+          lipo -create -output universal/assistant-jv \
+            target/aarch64-apple-darwin/release/assistant-jv target/x86_64-apple-darwin/release/assistant-jv
+          lipo -info universal/assistant-jv
+      - name: Set up signing (only when the certificate secret exists)
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          if [ -z "$APPLE_CERTIFICATE" ]; then echo "No signing certificate: building ad-hoc signed."; exit 0; fi
+          KEYCHAIN="$RUNNER_TEMP/build.keychain"
+          KC_PASS="$(uuidgen)"
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KC_PASS" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KC_PASS" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -t cert -f pkcs12 -k "$KEYCHAIN"
+          rm "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KC_PASS" "$KEYCHAIN" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain
+          id=$(security find-identity -v -p codesigning "$KEYCHAIN" | grep "Developer ID Application" | head -1 | sed -E 's/.*"(.*)"/\1/')
+          test -n "$id"
+          echo "SIGN_IDENTITY=$id" >> "$GITHUB_ENV"
+      # The universal program is made; the build folders are large, and the disk image needs room.
+      - name: Free disk space (a tagged build is not cached)
+        if: github.ref_type == 'tag'
+        run: rm -rf target/aarch64-apple-darwin target/x86_64-apple-darwin
+      - name: App and disk image
+        run: packaging/macos/build-app.sh "$VERSION" universal/assistant-jv dist
+      - name: Notarize (only when signed)
+        if: ${{ env.SIGN_IDENTITY != '' }}
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          xcrun notarytool submit dist/*.dmg --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_PASSWORD" --wait
+          xcrun stapler staple dist/*.dmg
+      - name: Look inside the disk image
+        run: |
+          hdiutil attach dist/*.dmg -mountpoint "$RUNNER_TEMP/dmg" -nobrowse -readonly
+          app="$RUNNER_TEMP/dmg/Assistant JV.app"
+          codesign --verify --strict "$app"
+          lipo "$app/Contents/MacOS/assistant-jv" -verify_arch arm64 x86_64
+          test "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = "io.github.atoharo.assistant-jv"
+          for f in TERMS.md PRIVACY.md DISCLAIMER.md THIRD_PARTY.md ONNXRUNTIME_NOTICES.txt LICENSE NOTICE; do
+            test -s "$app/Contents/Resources/Legal/$f"; test -s "$RUNNER_TEMP/dmg/Legal/$f"
+          done
+          hdiutil detach "$RUNNER_TEMP/dmg"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer-macos
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  windows:
+    needs: prepare
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      MSI_VERSION: ${{ needs.prepare.outputs.msi }}
+      # The speech libraries are built with the static C runtime; use the same for the rest, so the
+      # app also starts on a computer without the Visual C++ runtime.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: legal
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-windows
+      - run: cargo build --release --locked -p jv-app
+      # WiX 5: the last version without the maintenance-fee terms that came with WiX 6.
+      - name: Install WiX
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add -g WixToolset.UI.wixext/5.0.2
+      - name: Installer
+        shell: bash
+        run: |
+          mkdir dist
+          wix build -arch x64 -ext WixToolset.UI.wixext -d "Version=$MSI_VERSION" \
+            -d 'SourceDir=target\release' -d 'Root=.' -d 'TermsRtf=terms.rtf' \
+            'packaging\windows\assistant-jv.wxs' -o "dist/Assistant-JV-$VERSION-windows-x64.msi"
+      - name: Install it and look
+        shell: pwsh
+        run: |
+          $p = Start-Process msiexec -Wait -PassThru -ArgumentList "/i","dist\Assistant-JV-$env:VERSION-windows-x64.msi","/qn"
+          if ($p.ExitCode -ne 0) { throw "msiexec ended with $($p.ExitCode)" }
+          $d = "C:\Program Files\Assistant JV"
+          foreach ($f in "assistant-jv.exe","Legal\TERMS.txt","Legal\PRIVACY.txt","Legal\DISCLAIMER.txt","Legal\THIRD_PARTY.txt","Legal\ONNXRUNTIME_NOTICES.txt","Legal\LICENSE.txt","Legal\NOTICE.txt") {
+            if (-not (Test-Path "$d\$f")) { throw "$f is missing" }
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer-windows
+          path: dist/*.msi
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [prepare, macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # to create the draft release
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          pattern: installer-*
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          flags=()
+          case "$VERSION" in *-*) flags+=(--prerelease);; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --draft --generate-notes --title "Assistant JV $VERSION" "${flags[@]}"
