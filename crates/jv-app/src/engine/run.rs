@@ -528,10 +528,8 @@ impl Engine {
                     l.sub.clear();
                 }
             }),
-            VoiceEvent::NeedsName => self.say(&format!(
-                "Please say it with my name. For example: {}, yes.",
-                self.settings().assistant_name
-            )),
+            // Not an example of the exact words: those would count as an echo of his own voice.
+            VoiceEvent::NeedsName => self.say("Please say my name together with your answer."),
             VoiceEvent::NeedsButton => {
                 self.say("For this one, please press the button on the screen.")
             }
