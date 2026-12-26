@@ -12,18 +12,38 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
-/// Size of the download.
-pub const PACK_BYTES: u64 = 349_886_476;
-const PACK_SHA256: &str = "60703707bc05ccd48d60e1eb723f38b07d6e474795a0b6a588d7220400e0f7a4";
+/// Size of the download, for the progress bar. The publisher repacks the archive now and then (other
+/// languages change), so its exact size and hash are not relied on: every file that is kept is checked.
+pub const PACK_BYTES: u64 = 349_894_751;
 const PACK_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-multi-lang-v1_0.tar.bz2";
 
-/// (name, size) of every file that is kept.
-const FILES: [(&str, u64); 5] = [
-    ("model.onnx", 325_560_556),
-    ("voices.bin", 28_200_960),
-    ("tokens.txt", 687),
-    ("lexicon-gb-en.txt", 6_366_635),
-    ("LICENSE", 11_358),
+/// (name, size, SHA-256) of every file that is kept.
+const FILES: [(&str, u64, &str); 5] = [
+    (
+        "model.onnx",
+        325_560_556,
+        "b40f62b166ac8164b0627ef48a0b358eda0985e272fb03ef5252e7206305da11",
+    ),
+    (
+        "voices.bin",
+        28_200_960,
+        "1c5a5b983d3d50d8586d437a51f3faa2da7919ce76a013c081e65671a3447c29",
+    ),
+    (
+        "tokens.txt",
+        687,
+        "6ebb6bb288f20f3ae8d004d3c2ca27697da27c037d75e81a60e2a6a663f95425",
+    ),
+    (
+        "lexicon-gb-en.txt",
+        6_366_635,
+        "c4cbb37316f62210dff52718a7afcaae24f50c032cc75ab47ae67b831d1049e7",
+    ),
+    (
+        "LICENSE",
+        11_358,
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    ),
 ];
 const MARKER: &str = "voice.json";
 const PART: &str = "voice.download";
@@ -71,12 +91,19 @@ pub enum PackStatus {
     Ready,
 }
 
+#[derive(Clone)]
+struct Wanted {
+    name: String,
+    size: u64,
+    sha256: String,
+}
+
 /// What to fetch (replaced in tests).
 struct Source {
     url: String,
-    sha256: String,
+    /// About how large the download is.
     bytes: u64,
-    files: Vec<(String, u64)>,
+    files: Vec<Wanted>,
     /// Pause before trying again after a broken connection.
     wait: Duration,
 }
@@ -85,17 +112,38 @@ impl Source {
     fn pinned() -> Self {
         Self {
             url: PACK_URL.into(),
-            sha256: PACK_SHA256.into(),
             bytes: PACK_BYTES,
-            files: FILES.iter().map(|(n, s)| (n.to_string(), *s)).collect(),
+            files: FILES
+                .iter()
+                .map(|(n, s, h)| Wanted {
+                    name: n.to_string(),
+                    size: *s,
+                    sha256: h.to_string(),
+                })
+                .collect(),
             wait: Duration::from_secs(2),
         }
     }
+
+    /// Stands for exactly this set of files.
+    fn id(&self) -> String {
+        let all: Vec<&str> = self.files.iter().map(|f| f.sha256.as_str()).collect();
+        hex(&Sha256::digest(all.join(" ")))
+    }
+
+    /// More than this is not the voice.
+    fn most(&self) -> u64 {
+        self.bytes + self.bytes / 2
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[derive(Serialize, Deserialize)]
 struct Marker {
-    archive_sha256: String,
+    files: String,
 }
 
 /// Quick check, no hashing: the marker written after a verified install, and every file's size.
@@ -107,15 +155,15 @@ fn status_of(dir: &Path, src: &Source) -> PackStatus {
     let marked = std::fs::read(dir.join(MARKER))
         .ok()
         .and_then(|b| serde_json::from_slice::<Marker>(&b).ok())
-        .is_some_and(|m| m.archive_sha256 == src.sha256);
-    let there = |(name, size): &(String, u64)| {
-        std::fs::metadata(dir.join(name)).is_ok_and(|m| m.is_file() && m.len() == *size)
+        .is_some_and(|m| m.files == src.id());
+    let there = |f: &Wanted| {
+        std::fs::metadata(dir.join(&f.name)).is_ok_and(|m| m.is_file() && m.len() == f.size)
     };
     if marked && src.files.iter().all(there) {
         PackStatus::Ready
     } else if [MARKER, PART, STAGING]
         .into_iter()
-        .chain(src.files.iter().map(|f| f.0.as_str()))
+        .chain(src.files.iter().map(|f| f.name.as_str()))
         .any(|f| dir.join(f).exists())
     {
         PackStatus::Partial
@@ -147,8 +195,8 @@ async fn install_from(
     std::fs::create_dir_all(dir).map_err(disk)?;
     let part = dir.join(PART);
     download(&part, src, progress).await?;
-    let (dir, sha, files) = (dir.to_path_buf(), src.sha256.clone(), src.files.clone());
-    tokio::task::spawn_blocking(move || unpack(&dir, &sha, &files))
+    let (dir, id, files) = (dir.to_path_buf(), src.id(), src.files.clone());
+    tokio::task::spawn_blocking(move || unpack(&dir, &id, &files))
         .await
         .context("The voice could not be unpacked. Please try again.")?
 }
@@ -182,16 +230,11 @@ async fn download(
     let mut failures = 0;
     loop {
         let have = std::fs::metadata(part).map_or(0, |m| m.len());
-        if have == src.bytes {
-            progress(have, src.bytes);
-            return Ok(());
-        }
-        if have > src.bytes {
-            std::fs::remove_file(part).map_err(disk)?;
-            continue;
-        }
         match fetch(&client, part, have, src, progress).await {
-            Ok(()) => {}
+            Ok(()) => {
+                progress(src.bytes, src.bytes);
+                return Ok(());
+            }
             Err(Fetch::Fatal(e)) => return Err(e),
             Err(Fetch::Broken(e)) => {
                 // Any progress earns new tries: a slow, shaky line still gets there.
@@ -233,6 +276,15 @@ async fn fetch(
         s if s >= 500 || s == 429 || s == 408 => {
             return Err(Fetch::Broken(anyhow!("the server answered {status}")));
         }
+        // Everything is here already: "bytes */349894751".
+        416 if resp
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok()?.rsplit('/').next()?.parse::<u64>().ok())
+            == Some(have) =>
+        {
+            return Ok(());
+        }
         416 => {
             std::fs::remove_file(part).map_err(|e| Fetch::Fatal(disk(e)))?;
             return Err(Fetch::Broken(anyhow!("the server answered {status}")));
@@ -245,6 +297,8 @@ async fn fetch(
         }
     };
     let fatal = |e| Fetch::Fatal(disk(e));
+    let whole = resp.content_length().map(|n| at + n);
+    let shown = |at: u64| progress(at.min(src.bytes), src.bytes);
     let mut file = tokio::fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -253,18 +307,18 @@ async fn fetch(
         .open(part)
         .await
         .map_err(fatal)?;
-    progress(at, src.bytes);
+    shown(at);
     let result = loop {
         match resp.chunk().await {
             Ok(Some(b)) => {
                 at += b.len() as u64;
-                if at > src.bytes {
+                if at > src.most() {
                     drop(file);
                     let _ = std::fs::remove_file(part);
                     return Err(Fetch::Fatal(anyhow!(DAMAGED)));
                 }
                 file.write_all(&b).await.map_err(fatal)?;
-                progress(at, src.bytes);
+                shown(at);
             }
             Ok(None) => break Ok(()),
             Err(e) => break Err(broken(e)),
@@ -272,7 +326,7 @@ async fn fetch(
     };
     file.flush().await.map_err(fatal)?;
     file.sync_all().await.map_err(fatal)?;
-    if result.is_ok() && at < src.bytes {
+    if result.is_ok() && whole.is_some_and(|w| at < w) {
         return Err(Fetch::Broken(anyhow!("the connection ended early")));
     }
     result
@@ -280,34 +334,22 @@ async fn fetch(
 
 const DAMAGED: &str = "The downloaded voice is damaged, so it was deleted. Please try again.";
 
-fn unpack(dir: &Path, sha: &str, files: &[(String, u64)]) -> Result<()> {
+fn unpack(dir: &Path, id: &str, files: &[Wanted]) -> Result<()> {
     let part = dir.join(PART);
-    let mut hash = Sha256::new();
-    let mut f = std::fs::File::open(&part).map_err(disk)?;
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        match f.read(&mut buf).map_err(disk)? {
-            0 => break,
-            n => hash.update(&buf[..n]),
-        }
-    }
-    let got: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    if got != sha {
-        std::fs::remove_file(&part).map_err(disk)?;
-        bail!(DAMAGED);
-    }
     let staging = dir.join(STAGING);
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).map_err(disk)?;
-    let done = extract(&part, &staging, files).and_then(|()| {
+    let taken = extract(&part, &staging, files);
+    if taken.as_ref().is_err_and(|e| e.to_string() == DAMAGED) {
+        let _ = std::fs::remove_file(&part);
+    }
+    let done = taken.and_then(|()| {
         let _ = std::fs::remove_file(dir.join(MARKER));
-        for (name, _) in files {
+        for Wanted { name, .. } in files {
             // Windows will not rename over a file that is in use: say so plainly.
             std::fs::rename(staging.join(name), dir.join(name)).map_err(disk)?;
         }
-        let marker = serde_json::to_vec(&Marker {
-            archive_sha256: sha.into(),
-        })?;
+        let marker = serde_json::to_vec(&Marker { files: id.into() })?;
         std::fs::write(staging.join(MARKER), marker).map_err(disk)?;
         std::fs::rename(staging.join(MARKER), dir.join(MARKER)).map_err(disk)
     });
@@ -317,12 +359,12 @@ fn unpack(dir: &Path, sha: &str, files: &[(String, u64)]) -> Result<()> {
     Ok(())
 }
 
-/// Copy the wanted files, and nothing else, out of the archive. Paths inside the archive are only
+/// Copy the wanted files, and nothing else, out of the archive, and check each of them. Paths inside the archive are only
 /// compared, never used, so they cannot point outside the folder.
-fn extract(archive: &Path, to: &Path, files: &[(String, u64)]) -> Result<()> {
+fn extract(archive: &Path, to: &Path, files: &[Wanted]) -> Result<()> {
     let f = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(archive).map_err(disk)?);
     let mut tar = tar::Archive::new(bzip2::read::BzDecoder::new(f));
-    let mut left: Vec<&(String, u64)> = files.iter().collect();
+    let mut left: Vec<&Wanted> = files.iter().collect();
     for entry in tar.entries().context(DAMAGED)? {
         let mut entry = entry.context(DAMAGED)?;
         let path = entry.path().context(DAMAGED)?.into_owned();
@@ -330,17 +372,29 @@ fn extract(archive: &Path, to: &Path, files: &[(String, u64)]) -> Result<()> {
         let (Some(name), None) = (parts.next(), parts.next()) else {
             continue;
         };
-        let Some(i) = left.iter().position(|f| name.as_os_str() == f.0.as_str()) else {
+        let Some(i) = left
+            .iter()
+            .position(|f| name.as_os_str() == f.name.as_str())
+        else {
             continue;
         };
         if !entry.header().entry_type().is_file() {
             continue;
         }
-        let (name, size) = left.remove(i);
-        let mut out = std::fs::File::create(to.join(name)).map_err(disk)?;
-        let n = std::io::copy(&mut entry, &mut out).map_err(disk)?;
+        let want = left.remove(i);
+        let mut out = std::fs::File::create(to.join(&want.name)).map_err(disk)?;
+        let (mut hash, mut got, mut buf) = (Sha256::new(), 0u64, vec![0u8; 1 << 18]);
+        loop {
+            let n = entry.read(&mut buf).context(DAMAGED)?;
+            got += n as u64;
+            if n == 0 || got > want.size {
+                break;
+            }
+            hash.update(&buf[..n]);
+            std::io::Write::write_all(&mut out, &buf[..n]).map_err(disk)?;
+        }
         out.sync_all().map_err(disk)?;
-        if n != *size {
+        if got != want.size || hex(&hash.finalize()) != want.sha256 {
             bail!(DAMAGED);
         }
         if left.is_empty() {
@@ -356,8 +410,31 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tokio::io::AsyncReadExt;
 
+    /// Bytes that do not compress, so the archive is big enough to be cut.
+    fn model() -> Vec<u8> {
+        let mut s = 1u32;
+        (0..200_000)
+            .map(|_| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (s >> 24) as u8
+            })
+            .collect()
+    }
+
+    fn wanted(name: &str, data: &[u8]) -> Wanted {
+        Wanted {
+            name: name.into(),
+            size: data.len() as u64,
+            sha256: hex(&Sha256::digest(data)),
+        }
+    }
+
     /// A small archive shaped like the real one.
     fn archive() -> Vec<u8> {
+        packed(b"not needed")
+    }
+
+    fn packed(other: &[u8]) -> Vec<u8> {
         let mut tar = tar::Builder::new(bzip2::write::BzEncoder::new(
             vec![],
             bzip2::Compression::fast(),
@@ -368,18 +445,10 @@ mod tests {
             h.set_mode(0o644);
             tar.append_data(&mut h, name, data).unwrap();
         };
-        // Bytes that do not compress, so the archive is big enough to be cut.
-        let mut s = 1u32;
-        let model: Vec<u8> = (0..200_000)
-            .map(|_| {
-                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (s >> 24) as u8
-            })
-            .collect();
         add("pack/espeak-ng-data/en_dict", b"must never be kept");
         add("pack/espeak-ng-data/tokens.txt", b"nor this");
-        add("pack/model.onnx", &model);
-        add("pack/lexicon-zh.txt", b"not needed");
+        add("pack/model.onnx", &model());
+        add("pack/lexicon-zh.txt", other);
         add("pack/tokens.txt", b"a 1\n");
         add("pack/LICENSE", b"Apache");
         tar.into_inner().unwrap().finish().unwrap()
@@ -388,15 +457,11 @@ mod tests {
     fn source(url: String, body: &[u8]) -> Source {
         Source {
             url,
-            sha256: Sha256::digest(body)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect(),
             bytes: body.len() as u64,
             files: vec![
-                ("model.onnx".into(), 200_000),
-                ("tokens.txt".into(), 4),
-                ("LICENSE".into(), 6),
+                wanted("model.onnx", &model()),
+                wanted("tokens.txt", b"a 1\n"),
+                wanted("LICENSE", b"Apache"),
             ],
             wait: Duration::from_millis(5),
         }
@@ -534,6 +599,19 @@ mod tests {
         assert_eq!(status_of(tmp.path(), &src), PackStatus::Missing);
     }
 
+    /// It happened on 26 December 2026: a Chinese word list changed, and nothing that is used.
+    #[tokio::test]
+    async fn a_repacked_archive_with_the_same_files_is_fine() {
+        let (url, asked) = serve(packed(&[b'x'; 5000]), usize::MAX, true, None).await;
+        let src = source(url, &archive());
+        let tmp = tempfile::tempdir().unwrap();
+        install_from(tmp.path(), &src, &|a, b| assert!(a <= b))
+            .await
+            .unwrap();
+        assert_eq!(status_of(tmp.path(), &src), PackStatus::Ready);
+        assert_eq!(asked.lock().unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn clear_errors_when_offline_or_missing() {
         let body = archive();
@@ -579,7 +657,7 @@ mod tests {
 
     #[test]
     fn the_real_pack_is_pinned() {
-        assert_eq!(PACK_SHA256.len(), 64);
+        assert!(FILES.iter().all(|f| f.2.len() == 64));
         assert!(
             FILES
                 .iter()

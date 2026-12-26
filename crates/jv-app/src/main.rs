@@ -78,7 +78,7 @@ fn main() -> eframe::Result {
         // The app that is already running was asked to show itself.
         return Ok(());
     }
-    eframe::run_native(
+    let ended = eframe::run_native(
         "Assistant JV",
         options(),
         Box::new(move |cc| {
@@ -101,5 +101,35 @@ fn main() -> eframe::Result {
             app.only = one;
             Ok(Box::new(app))
         }),
-    )
+    );
+    #[cfg(windows)]
+    if let Err(e) = &ended {
+        no_window(&e.to_string());
+    }
+    ended
+}
+
+/// Without a window there is nobody to tell what went wrong, so the system says it.
+#[cfg(windows)]
+fn no_window(why: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    if std::env::var_os("CI").is_some() {
+        return; // nobody would press OK
+    }
+    let wide = |t: &str| -> Vec<u16> { t.encode_utf16().chain([0]).collect() };
+    let text = wide(&format!(
+        "Assistant JV could not open its window.\n\nThis usually means that the graphics driver of this \
+         computer is missing or too old (OpenGL 2.0 is needed). Update the graphics driver, restart, and \
+         try again.\n\nDetails: {why}"
+    ));
+    let title = wide("Assistant JV");
+    // SAFETY: both texts end with a zero and outlive the call; no owner window.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
 }

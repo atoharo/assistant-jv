@@ -36,10 +36,22 @@ jobs:
             pid=$!
             sleep 12
             screencapture -x "shots/window$mode.png" || true
+            sips -s format jpeg -s formatOptions 60 -Z 1100 "shots/window$mode.png" --out shots/small.jpg > /dev/null
+            echo "PICTURE window$mode"; base64 -i shots/small.jpg -b 180; echo "END PICTURE"
             kill -0 $pid || { echo "the app stopped by itself"; cat "shots/log$mode.txt"; exit 1; }
             ps -o rss=,%cpu= -p $pid
             kill $pid; sleep 2
           done
+      # The test machine has no graphics card; this draws in software. It is not part of the app.
+      - name: Software graphics for the test machine
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R pal1000/mesa-dist-win --pattern '*release-msvc.7z' -D "$RUNNER_TEMP/mesa"
+          7z x "$RUNNER_TEMP"/mesa/*.7z -o"$RUNNER_TEMP/mesa/x" > /dev/null
+          cp "$RUNNER_TEMP"/mesa/x/x64/{opengl32,libgallium_wgl}.dll target/release/
       - name: Start the app and take a picture
         if: runner.os == 'Windows'
         shell: pwsh
@@ -56,6 +68,12 @@ jobs:
             $i = New-Object System.Drawing.Bitmap $b.Width, $b.Height
             [System.Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
             $i.Save("$PWD\shots\window$mode.png")
+            $s = New-Object System.Drawing.Bitmap $i, 1024, ([int](1024 * $b.Height / $b.Width))
+            $m = New-Object System.IO.MemoryStream
+            $s.Save($m, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+            "PICTURE window$mode"
+            [Convert]::ToBase64String($m.ToArray()) -split '(.{180})' | Where-Object { $_ }
+            "END PICTURE"
             if ($p.HasExited) { "the app stopped by itself: $($p.ExitCode)"; Get-Content "shots\log$mode.txt"; $bad = $true }
             else { "memory MB: $([int]($p.WorkingSet64/1MB)), CPU s: $($p.CPU)"; Stop-Process $p; Start-Sleep 2 }
           }
