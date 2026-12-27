@@ -81,7 +81,7 @@ What you ask counts toward your plan's limits.
 | Screen Recording (Mac) | To see the screen when you ask for something. It takes single pictures, not a video. |
 | Accessibility (Mac) | To use the mouse and keyboard, and to notice Escape pressed twice. |
 
-macOS may ask again after an update, as long as the app is not signed with a developer certificate. To take a
+From version 1.0.7 on, macOS keeps them when the app is updated. To take a
 permission back, use System Settings > Privacy & Security.
 
 **To stop it:** say "stop", press Escape twice, or use the stop button.

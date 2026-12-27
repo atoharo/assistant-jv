@@ -131,6 +131,7 @@ jobs:
         if: github.ref_type != 'tag'   # what people get is built from nothing
         with:
           shared-key: release-macos
+          cache-on-failure: true
       - name: Speech libraries, checked
         env:
           ARM64_SHA256: 9ad41dac6b0dec78a6750a494eb596c9eadce91e0f232bfe1b361b1ced7cd25e
@@ -193,6 +194,10 @@ jobs:
         run: rm -rf target/aarch64-apple-darwin target/x86_64-apple-darwin
       - name: App and disk image
         run: bash packaging/macos/build-app.sh "$VERSION" universal/assistant-jv dist
+      # No later step can reach the key.
+      - name: Remove the certificate from this machine
+        if: ${{ always() && env.SIGN_SELF != '' }}
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain"
       - name: Notarize (only when signed)
         if: ${{ env.SIGN_IDENTITY != '' }}
         env:
