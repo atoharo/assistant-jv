@@ -1022,7 +1022,13 @@ async fn after_the_folder_is_deleted_anyone_can_sign_in() {
 #[tokio::test]
 async fn a_dropped_or_overtaken_sign_in_saves_no_account() {
     let w = World::new().await;
-    w.sim().code_delay = Duration::from_millis(400);
+    w.sim().code_delay = Duration::from_millis(1000);
+    // Waits for the exchange itself: a fixed time is too short on a busy machine.
+    let exchanged = async |n| {
+        while w.sim().serial < n {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
     // Dropped while the browser is open.
     let mut port = 0;
     let wait = w.gpt.sign_in(|u| {
@@ -1043,16 +1049,18 @@ async fn a_dropped_or_overtaken_sign_in_saves_no_account() {
         tokio::spawn(browse(port_of(&q), "GET", target));
         Ok(())
     });
-    let cut = tokio::time::timeout(Duration::from_millis(200), wait).await;
-    assert!(cut.is_err());
+    tokio::select! {
+        _ = wait => panic!("the sign-in ended before it was dropped"),
+        () = exchanged(1) => {}
+    }
+    tokio::time::sleep(Duration::from_millis(1200)).await;
     assert_eq!(w.sim().serial, 1);
-    tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(w.gpt.status(), Status::SignedOut);
     assert!(!w.dir.path().join("chatgpt/chatgpt.json").exists());
 
     // Not dropped, but the person signed out meanwhile.
     let out = async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        exchanged(2).await;
         w.gpt.sign_out().await;
     };
     let ((r, _, _), ()) = tokio::join!(w.sign_in("client_id=oaiapp_1&code=code-secret"), out);
