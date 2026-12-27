@@ -4,7 +4,8 @@
 #   git tag v1.0.1-rc1 && git push origin v1.0.1-rc1  # a pre-release
 #
 # The tag must match the version in crates/jv-app/Cargo.toml. The app sees a new version only after
-# someone publishes the draft. Run this by hand from the Actions tab to build without a release.
+# someone publishes the draft. Run this by hand from the Actions tab to build without a release, or
+# with "publish" ticked to release the version on main by itself once all checks have passed.
 #
 # Signing is optional. Without these secrets the macOS app is only ad-hoc signed and people have to
 # allow it in System Settings. The Windows installer is not signed.
@@ -19,6 +20,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish this version for everyone when all checks pass (from main only)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -270,14 +276,35 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' || (inputs.publish && github.ref == 'refs/heads/main')
     needs: [prepare, macos, windows]
     runs-on: ubuntu-latest
     permissions:
-      contents: write   # to create the draft release
+      contents: write   # to create the release
+      actions: read     # to see whether the tests passed
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.ref_type != 'tag'
+        with:
+          persist-credentials: false
+      - name: The tests passed for exactly this commit
+        if: github.ref_type != 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for _ in $(seq 80); do
+            state=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" \
+              --limit 1 --json status,conclusion --jq '.[0] | "\(.status) \(.conclusion)"')
+            echo "ci: $state"
+            case "$state" in
+              "completed success") exit 0;;
+              completed*) echo "The tests did not pass: nothing is published."; exit 1;;
+            esac
+            sleep 30
+          done
+          echo "The tests did not finish: nothing is published."; exit 1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
@@ -293,7 +320,23 @@ jobs:
           umask 077; printf '%s\n' "$UPDATE_SIGNING_KEY" > "$RUNNER_TEMP/key.pem"
           openssl pkeyutl -sign -rawin -inkey "$RUNNER_TEMP/key.pem" -in dist/SHA256SUMS -out dist/SHA256SUMS.sig
           rm "$RUNNER_TEMP/key.pem"
+      # Made as a draft with all its files first, so that the app never sees half a version.
+      - name: Publish
+        if: github.ref_type != 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="v$VERSION"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "$tag exists already: give the app a new version first"; exit 1
+          fi
+          awk -v h="## $VERSION" '$0 == h {on = 1; next} /^## / {on = 0} on' CHANGELOG.md > notes.md
+          test -s notes.md
+          gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --draft --title "Assistant JV $VERSION" --notes-file notes.md
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
       - name: Draft release
+        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
