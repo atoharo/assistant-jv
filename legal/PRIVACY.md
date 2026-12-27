@@ -118,10 +118,15 @@ Version 2026-12-27.2.
 ### Services and calendars you connect
 
 - Where: in private files on your computer: their addresses, the access they gave the app, and the names and
-  descriptions of the tools they offer. The app also keeps a list of reminders it has given. That list holds the
+  descriptions of the tools they offer. For Gmail and Google Calendar also the key you made at Google. The app
+  also keeps a list of reminders it has given. That list holds the
   titles of the events and tasks.
 - Who receives it: the service gets the app's requests, and what is in them. OpenAI gets the names and
   descriptions of the tools with your requests, and can get what the service answers.
+- Gmail and Google Calendar: the app asks Google only for permission to read. When it starts, about every ten
+  minutes, and when you ask about your day, it reads the sender and subject of unread emails, and your events. That
+  part stays on your computer. Other emails and events are read when your request needs them, and go to OpenAI with
+  it. The app does not use them for anything else, and nobody else gets them.
 - Why: to read or do things there for you, to tell you about your day, and not to remind you twice.
 - How long: until you remove the connection. Reminders are kept for about 90 days, or longer while a task is
   still open, also after you remove the connection. The service has its own rules.

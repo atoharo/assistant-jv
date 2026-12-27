@@ -1556,6 +1556,18 @@ pub fn asks_for_today(text: &str) -> bool {
         "ito", "list", "in", "at", "sa", "ng", "nang", "about",
     ];
     let any = |l: &[&str]| w.iter().any(|x| l.contains(x));
+    // "Any updates?", "what's new", "catch me up".
+    const NEWS: &[&str] = &[
+        "any", "updates", "new", "latest", "there", "all", "need", "ano", "bago",
+    ];
+    if w.iter()
+        .all(|x| ASK.contains(x) || WHEN.contains(x) || GLUE.contains(x) || NEWS.contains(x))
+        && (w.contains(&"updates")
+            || ["what new", "whats new", "ano bago", "anong bago"].contains(&w.join(" ").as_str()))
+        || ["catch me up", "fill me in"].contains(&w.join(" ").as_str())
+    {
+        return true;
+    }
     let known = w
         .iter()
         .all(|x| ASK.contains(x) || PLAN.contains(x) || WHEN.contains(x) || GLUE.contains(x));
@@ -2294,6 +2306,13 @@ mod tests {
             "sabihin mo sa akin ang plano ngayon",
             "Good morning, what's the plan for today?",
             "ano ang to-do natin ngayong araw",
+            "any updates?",
+            "What's new?",
+            "give me all the updates",
+            "do I have any new updates today",
+            "may updates ba",
+            "ano ang bago",
+            "catch me up",
         ] {
             if !asks_for_today(t) {
                 bad.push(format!("missed {t:?}"));
@@ -2319,6 +2338,11 @@ mod tests {
             "what's our data plan",
             "ano ang plan ng Globe",
             "read my email today",
+            "check for updates",
+            "update me on the horse",
+            "install the updates",
+            "open the new one",
+            "is there a new one",
             "today",
             "ngayon",
             "plan",

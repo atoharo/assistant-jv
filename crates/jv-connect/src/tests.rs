@@ -312,7 +312,14 @@ fn open(d: &Dir) -> Connect {
         max_bytes: 1 << 20,
         max_chars: 2000,
     };
-    Connect::open_with(&d.0, limits, TZ, Duration::from_secs(5)).unwrap()
+    Connect::open_with(
+        &d.0,
+        limits,
+        TZ,
+        Duration::from_secs(5),
+        google::Places::default(),
+    )
+    .unwrap()
 }
 /// Behaves like a browser: opens the page and follows it back to us.
 fn browser(url: &str) {
@@ -969,7 +976,7 @@ async fn suggestions_wait_and_the_list_is_checked() {
             .map(|c| c.name)
             .collect::<Vec<_>>()
     };
-    assert_eq!(names(&c), ["Notion", "Linear"]);
+    assert_eq!(names(&c), ["Gmail", "Google Calendar", "Notion", "Linear"]);
     assert!(
         c.connections()
             .iter()
@@ -982,7 +989,7 @@ async fn suggestions_wait_and_the_list_is_checked() {
             && b.sources.is_empty()
     );
     c.remove("linear").unwrap();
-    assert_eq!(names(&open(&d)), ["Notion"]);
+    assert_eq!(names(&open(&d)), ["Gmail", "Google Calendar", "Notion"]);
     assert!(c.add("again", "https://mcp.notion.com/mcp").is_err());
     assert!(c.add("notion", "https://mcp.example.com/mcp").is_err());
     assert!(c.add("x", "http://mcp.example.com/mcp").is_err());
@@ -1076,4 +1083,261 @@ fn one_unreadable_entry_does_not_cost_the_other_connections_and_memories() {
         assert_eq!(state.memories.len(), 1);
     }
     assert!(folder.join("connections.json.damaged").exists());
+}
+
+// ---- Google ----
+
+#[derive(Default)]
+struct FakeGoogle {
+    base: String,
+    scope: String,
+    asked: Vec<HashMap<String, String>>,
+    forms: Vec<HashMap<String, String>>,
+    revoked: u32,
+    calls: Vec<(String, Value)>,
+    threads: Value,
+    events: Value,
+}
+type G = Arc<Mutex<FakeGoogle>>;
+
+async fn google_server(scope: &str) -> (G, google::Places) {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+    let g = Arc::new(Mutex::new(FakeGoogle {
+        base: base.clone(),
+        scope: scope.into(),
+        threads: json!({}),
+        events: json!({}),
+        ..Default::default()
+    }));
+    async fn page(Ax(g): Ax<G>, Query(q): Query<HashMap<String, String>>) -> Redirect {
+        let to = format!(
+            "{}?code=c-1&state={}&iss={}",
+            q["redirect_uri"],
+            q["state"],
+            g.lock().unwrap().base
+        );
+        g.lock().unwrap().asked.push(q);
+        Redirect::to(&to)
+    }
+    async fn token(Ax(g): Ax<G>, Form(f): Form<HashMap<String, String>>) -> Response {
+        let mut g = g.lock().unwrap();
+        let ok = f["client_id"] == "me.apps.googleusercontent.com" && f["client_secret"] == "s3";
+        g.forms.push(f);
+        if !ok {
+            return (StatusCode::UNAUTHORIZED, "{}").into_response();
+        }
+        // As Google does: no new refresh token when one is renewed.
+        let mut v = json!({"access_token": format!("a-{}", g.forms.len()), "expires_in": 3599, "token_type": "Bearer", "scope": g.scope});
+        if g.forms.len() == 1 {
+            v["refresh_token"] = json!("r-1");
+        }
+        Json(v).into_response()
+    }
+    async fn rpc(g: G, which: &str, h: HeaderMap, v: Value) -> Response {
+        let mut g = g.lock().unwrap();
+        // The list of tools is open to everybody, their use is not.
+        let method = v["method"].as_str().unwrap();
+        if method == "tools/call" && h.get("authorization").is_none() {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        let t = |n: &str, ro: bool| json!({"name": n, "description": n, "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": ro}});
+        let result = match (method, which) {
+            ("initialize", _) => json!({"protocolVersion": "2025-06-18", "capabilities": {}}),
+            ("tools/list", "mail") => {
+                json!({"tools": [t("search_threads", true), t("get_thread", true), t("send_message", false)]})
+            }
+            ("tools/list", _) => {
+                json!({"tools": [t("list_events", true), t("delete_event", false)]})
+            }
+            ("tools/call", w) => {
+                let p = &v["params"];
+                g.calls
+                    .push((p["name"].as_str().unwrap().into(), p["arguments"].clone()));
+                let data = if w == "mail" { &g.threads } else { &g.events };
+                json!({"content": [{"type": "text", "text": data.to_string()}]})
+            }
+            _ => return StatusCode::ACCEPTED.into_response(),
+        };
+        Json(json!({"jsonrpc": "2.0", "id": v["id"], "result": result})).into_response()
+    }
+    let app = Router::new()
+        .route("/auth", get(page))
+        .route("/token", post(token))
+        .route(
+            "/revoke",
+            post(|Ax(g): Ax<G>| async move { g.lock().unwrap().revoked += 1 }),
+        )
+        .route(
+            "/mail",
+            post(|Ax(g): Ax<G>, h: HeaderMap, Json(v): Json<Value>| rpc(g, "mail", h, v)),
+        )
+        .route(
+            "/cal",
+            post(|Ax(g): Ax<G>, h: HeaderMap, Json(v): Json<Value>| rpc(g, "cal", h, v)),
+        )
+        .with_state(g.clone());
+    tokio::spawn(async move { axum::serve(l, app).await });
+    let places = google::Places {
+        gmail: format!("{base}/mail"),
+        calendar: format!("{base}/cal"),
+        issuer: base.clone(),
+        authorize: format!("{base}/auth"),
+        token: format!("{base}/token"),
+        revoke: format!("{base}/revoke"),
+    };
+    (g, places)
+}
+
+fn open_google(d: &Dir, p: &google::Places) -> Connect {
+    let limits = Limits {
+        timeout: Duration::from_secs(4),
+        max_bytes: 1 << 20,
+        max_chars: 20_000,
+    };
+    Connect::open_with(&d.0, limits, TZ, Duration::from_secs(5), p.clone()).unwrap()
+}
+
+#[tokio::test]
+async fn one_google_sign_in_connects_mail_and_calendar_for_reading_only() {
+    let (g, p) = google_server(google::SCOPES).await;
+    let d = dir();
+    let c = open_google(&d, &p);
+    let mail = c.add("My mail", &p.gmail).unwrap();
+    let cal = c.add("My days", &p.calendar).unwrap();
+    assert!(info(&c, &mail).needs_google_key && info(&c, &cal).needs_google_key);
+    let e = c.connect(&mail, no_browser).await.unwrap_err().to_string();
+    assert!(e.contains("key of your own"), "{e}");
+    assert!(c.set_google_key("not a key", "s3").is_err());
+    assert!(
+        c.set_google_key("me.apps.googleusercontent.com", " ")
+            .is_err()
+    );
+    let first = c
+        .set_google_key(" me.apps.googleusercontent.com ", "s3\n")
+        .unwrap();
+    assert_eq!(first.as_ref(), Some(&mail));
+    assert!(!info(&c, &mail).needs_google_key);
+    c.connect(&mail, browser).await.unwrap();
+    assert!(info(&c, &mail).connected && info(&c, &cal).connected);
+    {
+        let g = g.lock().unwrap();
+        assert_eq!(g.asked.len(), 1, "one page for both");
+        let q = &g.asked[0];
+        assert_eq!(q["access_type"], "offline");
+        assert_eq!(q["prompt"], "consent");
+        assert_eq!(q["code_challenge_method"], "S256");
+        assert!(!q.contains_key("resource") && !g.forms[0].contains_key("resource"));
+        assert!(q["scope"].split(' ').all(|s| s.ends_with(".readonly")));
+        assert!(
+            !q.values().any(|v| v == "s3"),
+            "the secret stays out of the address"
+        );
+    }
+    let names: Vec<String> = c.tools().specs().into_iter().map(|t| t.name).collect();
+    assert!(names.iter().any(|n| n.ends_with("search_threads")));
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.contains("send") || n.contains("delete"))
+    );
+    // The key is private, and the sign-in is still there after a start.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let f = d.0.join("connect/google-key.json");
+        assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let c = open_google(&d, &p);
+    assert!(info(&c, &cal).connected && !info(&c, &cal).needs_google_key);
+    // Renewed with the same refresh token, more than once.
+    for n in 1..=2 {
+        c.state().tokens.get_mut(&cal).unwrap().expire();
+        c.today("", None).await;
+        let g = g.lock().unwrap();
+        assert_eq!(g.forms.len(), 1 + n);
+        assert_eq!(g.forms[n]["refresh_token"], "r-1");
+    }
+    // The sign-in is shared: it ends at Google with the last one.
+    c.disconnect(&mail).await.unwrap();
+    assert_eq!(g.lock().unwrap().revoked, 0);
+    assert!(info(&c, &cal).connected);
+    c.disconnect(&cal).await.unwrap();
+    assert_eq!(g.lock().unwrap().revoked, 1);
+    c.forget_everything().await;
+    assert!(!d.0.join("connect/google-key.json").exists());
+}
+
+#[tokio::test]
+async fn a_box_that_was_not_ticked_is_said() {
+    let only_mail = "https://www.googleapis.com/auth/gmail.readonly";
+    let (_, p) = google_server(only_mail).await;
+    let d = dir();
+    let c = open_google(&d, &p);
+    let mail = c.add("My mail", &p.gmail).unwrap();
+    let cal = c.add("My days", &p.calendar).unwrap();
+    c.set_google_key("me.apps.googleusercontent.com", "s3")
+        .unwrap();
+    c.connect(&mail, browser).await.unwrap();
+    assert!(info(&c, &mail).connected && !info(&c, &cal).connected);
+    let e = c.connect(&cal, browser).await.unwrap_err().to_string();
+    assert!(e.contains("tick every box"), "{e}");
+}
+
+#[tokio::test]
+async fn mail_and_events_from_google_are_in_the_briefing_and_the_alerts() {
+    let (g, p) = google_server(google::SCOPES).await;
+    let d = dir();
+    let c = open_google(&d, &p);
+    let mail = c.add("My mail", &p.gmail).unwrap();
+    c.add("My days", &p.calendar).unwrap();
+    c.set_google_key("me.apps.googleusercontent.com", "s3")
+        .unwrap();
+    c.connect(&mail, browser).await.unwrap();
+    let now: DateTime<Utc> = "2026-12-26T02:00:00Z".parse().unwrap(); // 10 AM in Manila
+
+    let b = c.today_at(now, "Sam", None).await;
+    assert!(b.spoken.contains("Your calendar is clear"), "{}", b.spoken);
+    assert!(b.spoken.contains("no new email"), "{}", b.spoken);
+    {
+        let g = g.lock().unwrap();
+        let ev = &g.calls.iter().find(|c| c.0 == "list_events").unwrap().1;
+        assert_eq!(ev["startTime"], "2026-12-26T00:00:00");
+        assert_eq!(ev["endTime"], "2026-12-28T00:00:00");
+        assert_eq!(ev["timeZone"], "Asia/Manila");
+    }
+
+    let thread = |id: &str, from: &str, name: &str, subject: &str, labels: Value| json!({"id": id, "messages": [{"id": format!("m{id}"), "sender": from, "subject": subject, "labelIds": labels, "addressDisplayNames": [{"emailAddress": from, "displayName": name}]}]});
+    g.lock().unwrap().threads = json!({"threads": [
+        thread("1", "shop@example.com", "Shop", "Your parcel.", json!(["UNREAD"])),
+        thread("2", "ana@example.com", "Ana Cruz", "Budget for January?", json!(["UNREAD", "IMPORTANT"])),
+    ]});
+    let at = |t: &str| json!({"dateTime": t, "timeZone": "Asia/Manila"});
+    g.lock().unwrap().events = json!({
+        "summary": "Me", "defaultReminders": [{"method": "popup", "minutes": 10}],
+        "events": [
+            {"id": "a", "summary": "Team call", "status": "confirmed", "start": at("2026-12-26T11:00:00+08:00"), "end": at("2026-12-26T11:30:00+08:00")},
+            {"id": "b", "summary": "Not going", "start": at("2026-12-26T12:00:00+08:00"), "end": at("2026-12-26T12:30:00+08:00"), "attendees": [{"self": true, "responseStatus": "declined"}]},
+            {"id": "c", "summary": "Old one", "status": "cancelled", "start": at("2026-12-26T13:00:00+08:00"), "end": at("2026-12-26T13:30:00+08:00")},
+        ]
+    });
+    // Read quietly in the background: only the important one is worth a word, and only once.
+    c.gather(now, None).await;
+    let a = c.next_alert(now.into()).unwrap();
+    assert_eq!(a.kind, AlertKind::Mail);
+    assert_eq!(
+        a.text,
+        "You have an important email from Ana Cruz, about Budget for January."
+    );
+    assert!(c.next_alert(now.into()).is_none());
+
+    let b = c.today_at(now, "Sam", None).await;
+    assert!(b.spoken.contains("Team call, at 11:00 AM"), "{}", b.spoken);
+    assert!(!b.spoken.contains("Not going") && !b.spoken.contains("Old one"));
+    assert!(
+        b.spoken.contains("You have two unread emails. They are from: Ana Cruz, about Budget for January; Shop, about Your parcel."),
+        "{}",
+        b.spoken
+    );
+    assert!(b.items.iter().any(|i| i.when == "Email" && i.urgent));
 }

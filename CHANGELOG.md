@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.8
+
+- Gmail and Google Calendar in Options > Connections: one sign-in for both, with a free key of your own from Google,
+  and only for reading. Unread emails and today's events are part of the briefing, and an important email is told
+  when it comes in.
+- "Any updates?", "what's new" and "catch me up" give the briefing too.
+
 ## 1.0.7
 
 - macOS: updates keep the permissions. The app is now signed with the project's own certificate, so macOS sees every

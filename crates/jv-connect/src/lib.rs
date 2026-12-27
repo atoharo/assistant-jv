@@ -6,6 +6,7 @@
 //! data written by others: it is labelled as such for the model and never followed.
 
 mod brief;
+mod google;
 mod guard;
 mod ics;
 mod mcp;
@@ -18,6 +19,7 @@ mod tools;
 mod tests;
 
 pub use brief::{Briefing, TodayItem};
+pub use google::SETUP as GOOGLE_SETUP;
 
 use anyhow::{Result, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -43,6 +45,7 @@ const CONNECTIONS: &str = "connections.json";
 const MEMORY: &str = "memory.json";
 const ACTIVITY: &str = "activity.json";
 const ALERTS: &str = "alerts.json";
+const GOOGLE: &str = "google-key.json";
 const MAX_CONNECTIONS: usize = 20;
 const MAX_MEMORIES: usize = 500;
 const MAX_ACTIVITY: usize = 200;
@@ -56,9 +59,11 @@ const SOON: chrono::Duration = chrono::Duration::minutes(10);
 /// - Notion: <https://developers.notion.com/guides/mcp/build-mcp-client>
 /// - Linear: <https://linear.app/docs/mcp>
 ///
-/// Google (Calendar, Mail) and Slack want an app that is registered with them by hand. They are
-/// not offered; a calendar works through its private iCal address, the rest through the screen.
+/// Google wants a key that the person makes for their own account, see [`google`]. Slack wants an app
+/// that is registered by hand and is not offered; it works through the screen.
 const SUGGESTIONS: &[(&str, &str, &str)] = &[
+    ("gmail", "Gmail", google::GMAIL),
+    ("google-calendar", "Google Calendar", google::CALENDAR),
     ("notion", "Notion", "https://mcp.notion.com/mcp"),
     ("linear", "Linear", "https://mcp.linear.app/mcp"),
 ];
@@ -83,6 +88,8 @@ pub struct ConnectionInfo {
     pub busy: bool,
     /// A plain sentence.
     pub problem: Option<String>,
+    /// It is at Google, and the person has not given their key yet.
+    pub needs_google_key: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,6 +130,8 @@ pub enum AlertKind {
     Soon,
     /// Something passed its due time.
     Late,
+    /// An important email came in.
+    Mail,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,6 +194,8 @@ struct State {
     /// For the alerts: events of the next two days, and work with its source.
     soon: Vec<Event>,
     tasks: Vec<(String, brief::Task)>,
+    mail: Vec<brief::Mail>,
+    google: Option<google::Key>,
     busy: HashSet<String>,
     /// Goes up when everything is deleted, so that work started before leaves nothing behind.
     deletions: u64,
@@ -204,6 +215,8 @@ impl State {
             calendars: HashMap::new(),
             soon: vec![],
             tasks: vec![],
+            mail: vec![],
+            google: None,
             busy: HashSet::new(),
             deletions,
         }
@@ -223,6 +236,7 @@ struct Inner {
     limits: Limits,
     tz: Tz,
     sign_in_wait: Duration,
+    google: google::Places,
     state: Mutex<State>,
     links: Mutex<HashMap<String, Arc<Link>>>,
     /// The person's latest own words, in memory only.
@@ -314,10 +328,17 @@ impl Connect {
             Limits::default(),
             ics::local_zone(),
             Duration::from_secs(300),
+            google::Places::default(),
         )
     }
 
-    fn open_with(dir: &Path, limits: Limits, tz: Tz, sign_in_wait: Duration) -> Result<Self> {
+    fn open_with(
+        dir: &Path,
+        limits: Limits,
+        tz: Tz,
+        sign_in_wait: Duration,
+        google: google::Places,
+    ) -> Result<Self> {
         let store = Store::open(dir.join("connect"))?;
         let mut conns: Connections = store.load_list(CONNECTIONS, readable_connections);
         add_suggestions(&mut conns);
@@ -337,6 +358,8 @@ impl Connect {
             calendars: HashMap::new(),
             soon: vec![],
             tasks: vec![],
+            mail: vec![],
+            google: Some(store.load::<google::Key>(GOOGLE)).filter(|k| !k.id.is_empty()),
             busy: HashSet::new(),
             deletions: 0,
         };
@@ -347,6 +370,7 @@ impl Connect {
                 limits,
                 tz,
                 sign_in_wait,
+                google,
                 state: Mutex::new(state),
                 links: Mutex::default(),
                 said: Mutex::default(),
@@ -411,9 +435,29 @@ impl Connect {
                     connected: c.on,
                     busy: s.busy.contains(&c.id),
                     problem: c.problem.clone(),
+                    needs_google_key: s.google.is_none() && self.google_part(c).is_some(),
                 }
             })
             .collect()
+    }
+
+    fn google_part(&self, c: &Saved) -> Option<google::Part> {
+        self.inner.google.part(&c.url)
+    }
+
+    /// Keep the key that the person made at Google for their own account. Contacts nobody. Returns
+    /// the connection to start with; its sign-in connects the other one too.
+    pub fn set_google_key(&self, id: &str, secret: &str) -> Result<Option<String>> {
+        let key = google::Key::new(id, secret)?;
+        let mut s = self.state();
+        self.inner.store.save(GOOGLE, &key)?;
+        s.google = Some(key);
+        let first = s
+            .conns
+            .list
+            .iter()
+            .find(|c| !c.on && self.google_part(c).is_some());
+        Ok(first.map(|c| c.id.clone()))
     }
 
     /// Put a service or a private calendar address in the list. Contacts nobody. Returns the id
@@ -483,6 +527,7 @@ impl Connect {
         s.calendars.remove(id);
         s.soon.clear();
         s.tasks.clear();
+        s.mail.clear();
         self.inner.store.remove(&token_file(id));
         self.inner
             .links
@@ -532,6 +577,34 @@ impl Connect {
             }
             r = work => r,
         };
+        let also = match &res {
+            Ok((Some(t), _)) if self.google_part(&c).is_some() => Some(t.clone()),
+            _ => None,
+        };
+        self.finish_connect(&c, res)?;
+        if let Some(t) = also {
+            self.connect_other_google(&c, t).await;
+        }
+        Ok(())
+    }
+
+    /// One sign-in at Google is for both: connect the other one in the list as well. When that does
+    /// not work, it just stays unconnected.
+    async fn connect_other_google(&self, c: &Saved, t: Tokens) {
+        let other = self.state().conns.list.iter().find_map(|x| {
+            let part = self.google_part(x)?;
+            (x.id != c.id && !x.on && part.allowed(t.scope.as_deref())).then(|| x.clone())
+        });
+        let Some(other) = other else { return };
+        let _busy = Busy::new(self, &other.id);
+        if let Ok((cl, tools)) = self.start_mcp(&other, Some(&t.access)).await {
+            *self.link(&other.id).client.lock().await = Some(Arc::new(cl));
+            let _ = self.finish_connect(&other, Ok((Some(t), tools)));
+        }
+    }
+
+    fn finish_connect(&self, c: &Saved, res: Result<(Option<Tokens>, Vec<ToolDef>)>) -> Result<()> {
+        let id = c.id.as_str();
         match res {
             Ok((tokens, tools)) => {
                 let mut s = self.state();
@@ -572,12 +645,25 @@ impl Connect {
         let i = &self.inner;
         let url = net::check_typed(&c.url)?;
         *self.link(&c.id).client.lock().await = None;
-        let start = async |token: Option<&str>| -> Result<(Client, Vec<ToolDef>), Fail> {
-            let cl = Client::open(i.http.clone(), url.clone(), i.limits, token).await?;
-            let tools = cl.tools(token).await?;
-            Ok((cl, tools))
-        };
+        let start = async |token: Option<&str>| self.start_mcp(c, token).await;
         let plain = |f: Fail| anyhow!(explain(&c.name, &f));
+        if let Some(part) = self.google_part(c) {
+            let key = self.state().google.clone();
+            let Some(key) = key else {
+                bail!("Google wants a key of your own first. The steps are on this page.");
+            };
+            let t = oauth::sign_in_google(&i.http, &i.google, &key, open_browser, i.sign_in_wait)
+                .await?;
+            if !part.allowed(t.scope.as_deref()) {
+                bail!(
+                    "Google did not get your permission for {}. Please press Connect again and tick every box on Google's page.",
+                    c.name
+                );
+            }
+            let (cl, tools) = start(Some(&t.access)).await.map_err(plain)?;
+            *self.link(&c.id).client.lock().await = Some(Arc::new(cl));
+            return Ok((Some(t), tools));
+        }
         let first = match &c.sign_in {
             Some((metadata, scope)) => Err(Fail::SignIn(Challenge {
                 metadata: metadata.clone(),
@@ -598,6 +684,25 @@ impl Connect {
         Ok((tokens, tools))
     }
 
+    async fn start_mcp(
+        &self,
+        c: &Saved,
+        token: Option<&str>,
+    ) -> Result<(Client, Vec<ToolDef>), Fail> {
+        let i = &self.inner;
+        let url = net::check_typed(&c.url).map_err(|e| Fail::Other(e.to_string()))?;
+        let cl = Client::open(i.http.clone(), url, i.limits, token).await?;
+        let tools = self.offered(c, cl.tools(token).await?);
+        Ok((cl, tools))
+    }
+
+    fn offered(&self, c: &Saved, tools: Vec<ToolDef>) -> Vec<ToolDef> {
+        match self.google_part(c) {
+            Some(_) => google::reading_only(tools),
+            None => tools,
+        }
+    }
+
     /// Stop using it and delete its sign-in; it stays in the list. The service is told as well
     /// when it offers a way to do so.
     pub async fn disconnect(&self, id: &str) -> Result<()> {
@@ -613,7 +718,12 @@ impl Connect {
             let mut s = self.state();
             let t = self.drop_sign_in(&mut s, id);
             self.note(&mut s, &format!("Disconnected {name}"));
-            t
+            // Gmail and Google Calendar share one sign-in: end it at Google only with the last one.
+            let shared = |c: &Saved| self.google_part(c).is_some();
+            let list = &s.conns.list;
+            let in_use = list.iter().any(|c| c.id == id && shared(c))
+                && list.iter().any(|c| c.id != id && c.on && shared(c));
+            t.filter(|_| !in_use)
         };
         if let Some(t) = tokens {
             t.revoke(&self.inner.http).await;
@@ -693,7 +803,7 @@ impl Connect {
         let i = &self.inner;
         let url = net::check_typed(&c.url).map_err(|e| Fail::Other(e.to_string()))?;
         let cl = Arc::new(Client::open(i.http.clone(), url, i.limits, token).await?);
-        let tools = cl.tools(token).await?;
+        let tools = self.offered(c, cl.tools(token).await?);
         self.change(&c.id, |c| {
             // Disconnected or deleted meanwhile: leave nothing behind.
             if c.on {
@@ -1042,6 +1152,17 @@ impl Connect {
         provider: Option<Arc<dyn ModelProvider>>,
     ) -> Briefing {
         let (mut facts, sources) = self.gather(now, provider.as_ref()).await;
+        {
+            // Told now, so not again as an alert.
+            let mut s = self.state();
+            let s = &mut *s;
+            for m in &s.mail {
+                s.alerts.told.insert(m.key.clone(), now.timestamp());
+            }
+            if !s.mail.is_empty() {
+                self.save_alerts(s, now);
+            }
+        }
         facts.name = user_name.into();
         let (items, spoken) = brief::compose(&facts, now, self.inner.tz);
         Briefing {
@@ -1128,6 +1249,7 @@ impl Connect {
             .iter()
             .flat_map(|(n, l)| l.tasks.iter().map(|t| (n.clone(), t.clone())))
             .collect();
+        s.mail = f.lists.iter().flat_map(|(_, l)| l.mail.clone()).collect();
         // What is late already when it is first seen is news for the briefing, not an alert.
         let mut new = false;
         for (n, t) in &s.tasks {
@@ -1149,6 +1271,17 @@ impl Connect {
         provider: Option<&Arc<dyn ModelProvider>>,
         now: DateTime<Utc>,
     ) -> Result<Vec<brief::Found>, String> {
+        if let Some(part) = self.google_part(c) {
+            let Some((tool, ch)) = part.ask(&c.tools) else {
+                return Ok(vec![]);
+            };
+            let args = brief::fill(&ch.args, now, self.inner.tz);
+            let r = self.use_tool(c, &tool, &args).await?;
+            return part
+                .read(&r, &ch, self.inner.tz)
+                .map(|f| vec![f])
+                .ok_or_else(|| format!("I could not read the answer from {}.", c.name));
+        }
         let kept = |c: &Saved| {
             c.briefing
                 .as_ref()
@@ -1272,6 +1405,17 @@ impl Connect {
                             "{} in {n} was due {due}, and I have not seen it finished.",
                             guard::clean(&t.title, 60)
                         ),
+                    },
+                ));
+            }
+        }
+        for m in s.mail.iter().filter(|m| m.important) {
+            if !s.alerts.told.contains_key(&m.key) {
+                found.push((
+                    m.key.clone(),
+                    Alert {
+                        kind: AlertKind::Mail,
+                        text: format!("You have an important email from {}.", m.said()),
                     },
                 ));
             }

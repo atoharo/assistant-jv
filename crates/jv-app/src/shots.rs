@@ -279,6 +279,10 @@ fn scenes() -> Vec<(&'static str, View, &'static str)> {
         ("settings-connections", set(&|v| {
             v.connections[1].problem = Some("The sign-in was closed. Press Connect to try again.".into());
         }), "s3"),
+        ("settings-google", set(&|v| {
+            v.connections[0].needs_google_key = true;
+            v.connections[0].connected = false;
+        }), "s3"),
         ("settings-memory", r(), "s4"),
         ("settings-activity", r(), "s5"),
         ("settings-updating", set(&|v| {

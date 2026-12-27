@@ -31,6 +31,7 @@ pub struct Tokens {
     token_endpoint: String,
     #[serde(default)]
     pub revocation_endpoint: Option<String>,
+    /// Empty when the service does not want it.
     resource: String,
     pub access: String,
     #[serde(default)]
@@ -310,6 +311,81 @@ pub async fn sign_in(
     let client = client.ok_or_else(|| {
         anyhow!("This service did not accept Assistant JV as a new app, so I cannot connect to it by myself. I can still use it on your screen.")
     })?;
+    let way = Way {
+        v4,
+        v6,
+        redirect,
+        resource,
+        scope,
+        extra: &[],
+    };
+    ask_person(http, s, client, way, open_browser, wait).await
+}
+
+/// The sign-in at Google with the person's own key. Google knows the app already, so there is no
+/// registration; `offline` gives a sign-in that lasts.
+pub async fn sign_in_google(
+    http: &Http,
+    at: &crate::google::Places,
+    key: &crate::google::Key,
+    open_browser: &(dyn Fn(&str) + Send + Sync),
+    wait: Duration,
+) -> Result<Tokens> {
+    let s = Server {
+        issuer: at.issuer.clone(),
+        authorize: Url::parse(&at.authorize)?,
+        token: Url::parse(&at.token)?,
+        register: None,
+        revoke: Some(Url::parse(&at.revoke)?),
+        iss_promised: false,
+        methods: vec![],
+        offline: false,
+    };
+    let client = ClientId {
+        id: key.id.clone(),
+        secret: Some(key.secret.clone()),
+        method: "client_secret_post".into(),
+    };
+    let v4 = TcpListener::bind("127.0.0.1:0").await.map_err(|_| {
+        anyhow!("I could not prepare the sign-in on this computer. Please try again.")
+    })?;
+    let way = Way {
+        redirect: format!("http://127.0.0.1:{}/callback", v4.local_addr()?.port()),
+        v4,
+        v6: None,
+        resource: String::new(),
+        scope: Some(crate::google::SCOPES.into()),
+        extra: &[("access_type", "offline"), ("prompt", "consent")],
+    };
+    ask_person(http, s, client, way, open_browser, wait).await
+}
+
+struct Way<'a> {
+    v4: TcpListener,
+    v6: Option<TcpListener>,
+    redirect: String,
+    resource: String,
+    scope: Option<String>,
+    extra: &'a [(&'a str, &'a str)],
+}
+
+/// Open the page, wait for the person, and exchange the code.
+async fn ask_person(
+    http: &Http,
+    s: Server,
+    client: ClientId,
+    way: Way<'_>,
+    open_browser: &(dyn Fn(&str) + Send + Sync),
+    wait: Duration,
+) -> Result<Tokens> {
+    let Way {
+        v4,
+        v6,
+        redirect,
+        resource,
+        scope,
+        extra,
+    } = way;
     let (verifier, state) = (secret(), secret());
     let hash = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(&verifier));
     let mut url = s.authorize.clone();
@@ -320,8 +396,13 @@ pub async fn sign_in(
             .append_pair("redirect_uri", &redirect)
             .append_pair("state", &state)
             .append_pair("code_challenge", &hash)
-            .append_pair("code_challenge_method", "S256")
-            .append_pair("resource", &resource);
+            .append_pair("code_challenge_method", "S256");
+        if !resource.is_empty() {
+            q.append_pair("resource", &resource);
+        }
+        for (k, v) in extra {
+            q.append_pair(k, v);
+        }
         if let Some(sc) = &scope {
             q.append_pair("scope", sc);
         }
@@ -369,7 +450,9 @@ impl Tokens {
     async fn ask(&mut self, http: &Http, form: &[(&str, &str)]) -> Result<(), RefreshFail> {
         let url = Url::parse(&self.token_endpoint).map_err(|_| RefreshFail::Ended)?;
         let mut form: Vec<(&str, &str)> = form.to_vec();
-        form.push(("resource", &self.resource));
+        if !self.resource.is_empty() {
+            form.push(("resource", &self.resource));
+        }
         let mut r = http
             .for_url(&url)
             .post(url.clone())

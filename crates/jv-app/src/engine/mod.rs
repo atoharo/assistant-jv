@@ -789,6 +789,7 @@ impl Backend for Engine {
                         url: c.url,
                         connected: c.connected,
                         problem: c.problem,
+                        needs_google_key: c.needs_google_key,
                     })
                     .collect()
             } else {
@@ -923,6 +924,15 @@ impl Backend for Engine {
                     Err(e) => self.fail(&e.to_string()),
                 };
             }
+            Action::GoogleKey { id, secret } => match self.connect.set_google_key(&id, &secret) {
+                Ok(first) => {
+                    self.edit(|l| l.problem = None);
+                    if let Some(id) = first {
+                        self.connect_to(id);
+                    }
+                }
+                Err(e) => self.fail(&e.to_string()),
+            },
             Action::RemoveConnection(id) => {
                 if let Err(e) = self.connect.remove(&id) {
                     self.fail(&e.to_string());

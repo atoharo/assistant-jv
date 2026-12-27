@@ -85,6 +85,8 @@ pub struct Connection {
     pub connected: bool,
     pub busy: bool,
     pub problem: Option<String>,
+    /// It is at Google, and the person has not given their own key yet.
+    pub needs_google_key: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -289,6 +291,11 @@ pub enum Action {
         url: String,
     },
     RemoveConnection(String),
+    /// The key the person made at Google for their own account; then sign in.
+    GoogleKey {
+        id: String,
+        secret: String,
+    },
     Forget(String),
     ClearActivity,
     /// Delete every local file of the app (sign-in, memory, activity, settings).

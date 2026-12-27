@@ -249,8 +249,31 @@ pub fn split<R>(
 
 /// A one-line text field with a name for screen readers.
 pub fn field(ui: &mut Ui, text: &mut String, name: &str, hint: &str, width: f32) -> Response {
+    any_field(ui, text, name, hint, width, false)
+}
+
+/// Shows dots instead of what is typed.
+pub fn secret_field(
+    ui: &mut Ui,
+    text: &mut String,
+    name: &str,
+    hint: &str,
+    width: f32,
+) -> Response {
+    any_field(ui, text, name, hint, width, true)
+}
+
+fn any_field(
+    ui: &mut Ui,
+    text: &mut String,
+    name: &str,
+    hint: &str,
+    width: f32,
+    secret: bool,
+) -> Response {
     let r = ui.add(
         TextEdit::singleline(text)
+            .password(secret)
             .hint_text(RichText::new(hint).color(MUTED))
             .font(font(BODY))
             .text_color(WHITE)

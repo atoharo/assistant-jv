@@ -51,6 +51,9 @@ pub struct Edit {
     blocked: String,
     name: String,
     url: String,
+    /// The Google key. Held only until it is saved.
+    key_id: String,
+    key_secret: String,
     problem: Option<&'static str>,
 }
 
@@ -62,6 +65,8 @@ impl Edit {
             blocked: String::new(),
             name: String::new(),
             url: String::new(),
+            key_id: String::new(),
+            key_secret: String::new(),
             problem: None,
         }
     }
@@ -631,7 +636,10 @@ impl App {
         );
         ui.add_space(6.0);
         let mut send = None;
-        for c in &self.view.connections {
+        if self.view.connections.iter().any(|c| c.needs_google_key) {
+            send = self.google_key(ui);
+        }
+        for c in self.view.connections.iter().filter(|c| !c.needs_google_key) {
             card(ui, |ui| {
                 let name = text::clean(&c.name, 60);
                 let act = if c.connected { "Disconnect" } else { "Connect" };
@@ -707,6 +715,49 @@ impl App {
         if let Some(a) = send {
             self.act(a);
         }
+    }
+
+    /// Google gives access only to a key that the person made for their own account.
+    fn google_key(&mut self, ui: &mut Ui) -> Option<Action> {
+        let mut send = None;
+        card(ui, |ui| {
+            ui.label(
+                RichText::new("Gmail and Google Calendar")
+                    .size(18.0)
+                    .color(WHITE),
+            );
+            small(
+                ui,
+                "Google wants a free key of your own, once. I can then read both; I cannot send, change \
+                 or delete anything there. The key stays on this computer.",
+            );
+            for t in [
+                "1. Open Google's page and sign in with the account I should read.",
+                "2. Make a new project, name the app Assistant JV, and keep Desktop app.",
+                "3. Copy the Client ID and the Client Secret into the fields below.",
+            ] {
+                ui.label(coloured(t, BODY, TEXT));
+            }
+            if button(ui, "Open Google's page", Look::Ghost).clicked() {
+                send = Some(Action::OpenUrl(jv_connect::GOOGLE_SETUP.into()));
+            }
+            let w = ui.available_width().min(460.0) - 28.0;
+            field(ui, &mut self.edit.key_id, "Client ID", "Client ID", w);
+            secret_field(
+                ui,
+                &mut self.edit.key_secret,
+                "Client Secret",
+                "Client Secret",
+                w,
+            );
+            if button(ui, "Save and connect", Look::Main).clicked() {
+                send = Some(Action::GoogleKey {
+                    id: self.edit.key_id.trim().into(),
+                    secret: std::mem::take(&mut self.edit.key_secret),
+                });
+            }
+        });
+        send
     }
 
     fn memory(&mut self, ui: &mut Ui) {

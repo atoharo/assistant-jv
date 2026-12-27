@@ -93,6 +93,7 @@ pub fn ready_view() -> View {
                 connected: true,
                 busy: false,
                 problem: None,
+                needs_google_key: false,
             },
             Connection {
                 id: "tasks".into(),
@@ -101,6 +102,7 @@ pub fn ready_view() -> View {
                 connected: false,
                 busy: false,
                 problem: None,
+                needs_google_key: false,
             },
         ],
         memories: vec![
@@ -440,7 +442,14 @@ impl Backend for Demo {
                 connected: false,
                 busy: false,
                 problem: None,
+                needs_google_key: false,
             }),
+            Action::GoogleKey { .. } => {
+                for c in &mut v.connections {
+                    c.connected |= c.needs_google_key;
+                    c.needs_google_key = false;
+                }
+            }
             Action::RemoveConnection(id) => v.connections.retain(|c| c.id != id),
             Action::Forget(id) => v.memories.retain(|(i, _)| *i != id),
             Action::ClearActivity => v.activity.clear(),

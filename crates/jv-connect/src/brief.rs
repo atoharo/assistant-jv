@@ -51,6 +51,28 @@ pub struct Task {
     pub due: Due,
 }
 
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Mail {
+    /// The same for the same message, to tell about it once.
+    pub key: String,
+    pub from: String,
+    pub subject: String,
+    /// Marked as important by the mail service.
+    pub important: bool,
+}
+
+impl Mail {
+    /// "Ana Cruz, about Budget"
+    pub fn said(&self) -> String {
+        let subject = self.subject.trim_end_matches(['.', '!', '?', ',', ' ']);
+        if subject.is_empty() {
+            self.from.clone()
+        } else {
+            format!("{}, about {subject}", self.from)
+        }
+    }
+}
+
 /// What one tool showed.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Found {
@@ -60,6 +82,8 @@ pub struct Found {
     pub tasks: Vec<Task>,
     pub undated: usize,
     pub events: Vec<Event>,
+    /// Unread emails, the newest first.
+    pub mail: Vec<Mail>,
     /// The service has more than it sent.
     pub partial: bool,
 }
@@ -253,6 +277,11 @@ pub fn fill(args: &Value, now: DateTime<Utc>, tz: Tz) -> Value {
                     .replace("{tomorrow}", &day(to))
                     .replace("{start_of_today}", &from.with_timezone(&tz).to_rfc3339())
                     .replace("{end_of_today}", &to.with_timezone(&tz).to_rfc3339())
+                    .replace("{local_start_of_today}", &crate::google::local(from, tz))
+                    .replace(
+                        "{local_end_of_tomorrow}",
+                        &crate::google::local(to + chrono::Duration::days(1), tz),
+                    )
                     .replace("{time_zone}", tz.name()),
             )
         }
@@ -685,6 +714,42 @@ pub fn compose(f: &Facts, now: DateTime<Utc>, tz: Tz) -> (Vec<TodayItem>, String
             if l.partial {
                 others.push(format!("{source} has more events than I could read."));
             }
+            continue;
+        }
+        if l.noun == "email" {
+            // The important ones first; the order is the same otherwise.
+            let mut top: Vec<&Mail> = l.mail.iter().collect();
+            top.sort_by_key(|m| !m.important);
+            for m in top.iter().take(5) {
+                items.push((
+                    i64::MAX,
+                    TodayItem {
+                        when: "Email".into(),
+                        what: if m.subject.is_empty() {
+                            m.from.clone()
+                        } else {
+                            format!("{}: {}", m.from, m.subject)
+                        },
+                        urgent: m.important,
+                    },
+                ));
+            }
+            let top: Vec<String> = top.iter().take(3).map(|m| m.said()).collect();
+            others.push(match (l.mail.len(), top.as_slice()) {
+                (0, _) => "There is no new email that needs you.".into(),
+                (1, [one]) => format!("You have one unread email, from {one}."),
+                (n, _) => format!(
+                    "You have {}{} unread emails. {}: {}.",
+                    if l.partial { "more than " } else { "" },
+                    number(n),
+                    if n > top.len() {
+                        "The first ones are from"
+                    } else {
+                        "They are from"
+                    },
+                    top.join("; ")
+                ),
+            });
             continue;
         }
         let (mut late, mut due) = (0, 0);
