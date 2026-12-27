@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.3
+
+- Updates install from inside the app: Settings, ChatGPT and updates, "Update to ...". The download is checked, the
+  app opens again by itself, and the version before comes back if the new one does not start.
+- "Check for updates" button, and a look every six hours while the app runs (can be switched off).
+- The voice has no room, echo or reverberation any more. It is close, even and exact.
+
 ## 1.0.2
 
 - A calmer, slightly deeper and more natural voice, with a smooth room around it instead of the small metal can.

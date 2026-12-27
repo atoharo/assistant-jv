@@ -1,27 +1,12 @@
-//! The sound of the voice: a small streaming effect that puts the speaker inside a metal can,
-//! and loudness control.
+//! The sound of the voice: what makes it a little more than human, and loudness control.
 //!
-//! The effect is a port of the approved setting (band 380-4000 Hz, tube 0.6, resonance 0.7,
-//! tail 0.26). It is linear and carries its state from block to block, so the output does not
-//! depend on how the input is cut up.
+//! No room, echo or reverberation: nothing is heard after the voice stops. What is left is a very
+//! even, close and exact voice, with two faint copies of itself a hair higher and lower.
 
 use std::f64::consts::PI;
 
 /// The only sample rate the effect is tuned for (the voice model's own rate).
 pub const RATE: u32 = 24_000;
-
-/// The dense 90 ms noise tail (2160 samples). A fixed table: the same seeded noise as the
-/// approved sample, so the can always sounds identical.
-static TAIL: &[u8] = include_bytes!("data/can_ir.f32");
-
-pub(crate) fn table(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| f32::from_le_bytes(*b))
-        .collect()
-}
 
 /// One second-order filter section (transposed direct form II, `a0 == 1`).
 #[derive(Clone, Debug)]
@@ -45,129 +30,113 @@ impl Biquad {
     }
 }
 
-/// Feedback comb `y[n] = (1 - fb) x[n] + fb y[n - d]`.
+/// A copy of the voice that is a few hundredths of a semitone off. Two read heads glide through a
+/// very short delay and take turns, so the copy stays within [`GLIDE_MS`] of the voice: it melts
+/// into it and is never heard as an echo.
 #[derive(Clone, Debug)]
-struct Comb {
-    line: Vec<f64>,
+struct Copy {
+    line: Vec<f32>,
     at: usize,
-    fb: f64,
+    phase: f64,
+    step: f64,
 }
 
-impl Comb {
-    fn new(delay: usize, fb: f64) -> Self {
+const GLIDE_MS: f64 = 9.0;
+
+impl Copy {
+    fn new(cents: f64) -> Self {
+        let n = (GLIDE_MS * RATE as f64 / 1000.0) as usize;
         Self {
-            line: vec![0.0; delay],
+            line: vec![0.0; n + 4],
             at: 0,
-            fb,
+            phase: 0.0,
+            step: (1.0 - 2f64.powf(cents / 1200.0)) / n as f64,
         }
     }
 
     #[inline]
-    fn step(&mut self, x: f64) -> f64 {
-        let y = (1.0 - self.fb) * x + self.fb * self.line[self.at];
-        self.line[self.at] = y;
-        self.at = (self.at + 1) % self.line.len();
+    fn step(&mut self, x: f32) -> f32 {
+        let len = self.line.len();
+        self.line[self.at] = x;
+        let head = |phase: f64| {
+            let d = phase * (len - 4) as f64;
+            let (i, f) = (d as usize, d.fract() as f32);
+            let a = self.line[(self.at + len - i) % len];
+            let b = self.line[(self.at + len - i - 1) % len];
+            // Each head is silent where it jumps back.
+            (a + (b - a) * f) * (PI * phase).sin().powi(2) as f32
+        };
+        let y = head(self.phase) + head((self.phase + 0.5).fract());
+        self.phase = (self.phase + self.step).rem_euclid(1.0);
+        self.at = (self.at + 1) % len;
         y
     }
 }
 
-/// How much of the sound goes through the metal tube.
-const TUBE: f64 = 0.6;
-const TAIL_GAIN: f32 = 0.26;
-const RESONANCE: [f64; 2] = [0.7, 0.7 * 0.9];
+/// How loud the copies are next to the voice.
+const COPIES: f32 = 0.30;
+/// Above this level the voice is held back, so that every word is equally present.
+const HOLD: f32 = 0.10;
+const HOLD_RATIO: f32 = 3.0;
 
-/// The "inside a metal can" effect. Feed it blocks of any size.
+/// The effect. Feed it blocks of any size; it is over [`GLIDE_MS`] after the voice.
 #[derive(Clone, Debug)]
-pub struct Can {
-    band: [Biquad; 2],
-    combs: [Comb; 3],
-    peaks: [Biquad; 2],
-    /// The tail's impulse response, reversed so the convolution is a plain dot product.
-    tail: Vec<f32>,
-    /// The last `tail.len() - 1` samples that went into the tail.
-    history: Vec<f32>,
+pub struct Exact {
+    low: Biquad,
+    clear: Biquad,
+    level: f32,
+    copies: [Copy; 2],
 }
 
-impl Default for Can {
+impl Default for Exact {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Can {
+impl Exact {
     pub fn new() -> Self {
-        let mut tail = table(TAIL);
-        tail.reverse();
         Self {
-            // Butterworth band-pass, order 2, 380-4000 Hz at 24 kHz.
-            band: [
-                Biquad::new(
-                    [
-                        0.13227382587651798,
-                        0.26454765175303596,
-                        0.13227382587651798,
-                    ],
-                    [-0.7258511520153795, 0.30977598489488556],
-                ),
-                Biquad::new([1.0, -2.0, 1.0], [-1.8623330858148814, 0.8730908288453184]),
-            ],
-            // 2.3, 3.7 and 5.3 ms: far too short to be heard as an echo.
-            combs: [
-                Comb::new(55, 0.55),
-                Comb::new(88, 0.50),
-                Comb::new(127, 0.45),
-            ],
-            // Resonances at 950 Hz (Q 3) and 2300 Hz (Q 3.5).
-            peaks: [
-                Biquad::new(
-                    [0.039823629159862484, 0.0, -0.039823629159862484],
-                    [-1.861265234776633, 0.920352741680275],
-                ),
-                Biquad::new(
-                    [0.07938685905382248, 0.0, -0.07938685905382248],
-                    [-1.5174027980866314, 0.841226281892355],
-                ),
-            ],
-            history: vec![0.0; tail.len() - 1],
-            tail,
+            low: high_pass(85.0),
+            clear: peak(3_000.0, 0.9, 2.5),
+            level: 0.0,
+            copies: [Copy::new(9.0), Copy::new(-9.0)],
         }
     }
 
-    /// Process one block in place.
     pub fn process(&mut self, block: &mut [f32]) {
-        for s in block.iter_mut() {
-            let mut y = *s as f64;
-            for f in &mut self.band {
-                y = f.step(y);
-            }
-            let tube: f64 = self.combs.iter_mut().map(|c| c.step(y)).sum::<f64>() / 3.0 * 2.2;
-            y = (1.0 - TUBE) * y + TUBE * tube;
-            for (f, g) in self.peaks.iter_mut().zip(RESONANCE) {
-                y += g * f.step(y);
-            }
-            *s = y as f32;
+        let glide = |ms: f32| 1.0 - (-1000.0 / (ms * RATE as f32)).exp();
+        let (up, down) = (glide(4.0), glide(70.0));
+        for s in block {
+            let x = self.clear.step(self.low.step(*s as f64)) as f32;
+            let k = if x.abs() > self.level { up } else { down };
+            self.level += (x.abs() - self.level) * k;
+            let hold = (self.level / HOLD).max(1.0).powf(1.0 / HOLD_RATIO - 1.0);
+            let x = x * hold;
+            let [a, b] = &mut self.copies;
+            *s = x + COPIES * (a.step(x) + b.step(x));
         }
-        let keep = self.history.len();
-        let mut line = std::mem::take(&mut self.history);
-        line.extend_from_slice(block);
-        for (i, s) in block.iter_mut().enumerate() {
-            *s += TAIL_GAIN * dot(&line[i..i + self.tail.len()], &self.tail);
-        }
-        line.drain(..line.len() - keep);
-        self.history = line;
     }
 }
 
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    let (a8, ar) = a.as_chunks::<8>();
-    let (b8, br) = b.as_chunks::<8>();
-    let mut acc = [0f32; 8];
-    for (x, y) in a8.iter().zip(b8) {
-        for k in 0..8 {
-            acc[k] += x[k] * y[k];
-        }
-    }
-    acc.iter().sum::<f32>() + ar.iter().zip(br).map(|(x, y)| x * y).sum::<f32>()
+/// Second order, no bump.
+fn high_pass(hz: f64) -> Biquad {
+    let w = 2.0 * PI * hz / RATE as f64;
+    let (c, al) = (w.cos(), w.sin() / 2f64.sqrt());
+    let a0 = 1.0 + al;
+    let b = (1.0 + c) / 2.0 / a0;
+    Biquad::new([b, -2.0 * b, b], [-2.0 * c / a0, (1.0 - al) / a0])
+}
+
+fn peak(hz: f64, q: f64, db: f64) -> Biquad {
+    let g = 10f64.powf(db / 40.0);
+    let w = 2.0 * PI * hz / RATE as f64;
+    let (c, al) = (w.cos(), w.sin() / (2.0 * q));
+    let a0 = 1.0 + al / g;
+    Biquad::new(
+        [(1.0 + al * g) / a0, -2.0 * c / a0, (1.0 - al * g) / a0],
+        [-2.0 * c / a0, (1.0 - al / g) / a0],
+    )
 }
 
 /// Loudness the voice is brought to.
@@ -287,50 +256,37 @@ mod tests {
     }
 
     #[test]
-    fn effect_is_the_approved_one() {
-        // The Python original's answer to a single click; the effect is linear, so an equal
-        // answer means an equal sound for every input.
-        let want = table(include_bytes!("data/can_response.f32"));
-        let mut got = vec![0f32; want.len()];
-        got[0] = 1.0;
-        Can::new().process(&mut got);
-        let worst = got
-            .iter()
-            .zip(&want)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0, f32::max);
-        assert!(worst < 2e-6, "largest difference {worst}");
-    }
-
-    #[test]
     fn effect_does_not_depend_on_block_size() {
         let x = noise(9000);
         let mut whole = x.clone();
-        Can::new().process(&mut whole);
-        for size in [1usize, 7, 480, 2159, 2160, 5000] {
+        Exact::new().process(&mut whole);
+        for size in [1usize, 7, 480, 5000] {
             let mut cut = x.clone();
-            let mut can = Can::new();
-            cut.chunks_mut(size).for_each(|b| can.process(b));
-            for (a, b) in cut.iter().zip(&whole) {
-                assert!((a - b).abs() < 1e-6, "block size {size}");
-            }
+            let mut e = Exact::new();
+            cut.chunks_mut(size).for_each(|b| e.process(b));
+            assert_eq!(cut, whole, "block size {size}");
         }
     }
 
     #[test]
-    fn tail_is_dense_and_short_not_an_echo() {
-        let mut y = vec![0f32; 12_000];
-        y[0] = 1.0;
-        Can::new().process(&mut y);
-        let energy = |a: usize, b: usize| y[a..b].iter().map(|s| s * s).sum::<f32>();
-        // Falls steadily: no later 5 ms stretch is louder than the one 10 ms before it.
-        for k in 3..18 {
-            assert!(energy(k * 120, k * 120 + 120) < 1.6 * energy(k * 120 - 240, k * 120 - 120));
-        }
-        assert!(
-            energy(4800, 12_000) < 1e-8 * energy(0, 4800),
-            "gone after 200 ms"
-        );
+    fn there_is_no_echo_and_no_room() {
+        let mut y = noise(12_000);
+        y.resize(24_000, 0.0);
+        Exact::new().process(&mut y);
+        let top = |a: usize, b: usize| y[a..b].iter().fold(0f32, |m, s| m.max(s.abs()));
+        // 30 ms after the voice stops there is nothing left (-60 dB, the end of the bass filter).
+        assert!(top(12_720, 24_000) < 1e-3 * top(6_000, 12_000));
+    }
+
+    #[test]
+    fn loud_and_soft_words_come_closer_together() {
+        let level = |gain: f32| {
+            let mut x: Vec<f32> = noise(24_000).iter().map(|s| s * gain).collect();
+            Exact::new().process(&mut x);
+            (x[12_000..].iter().map(|s| s * s).sum::<f32>() / 12_000.0).sqrt()
+        };
+        let apart = level(2.0) / level(1.0);
+        assert!((1.05..1.8).contains(&apart), "{apart}");
     }
 
     #[test]

@@ -699,15 +699,48 @@ impl App {
             ui,
             "This asks GitHub for the newest version number. Nothing about you is sent.",
         );
-        match &self.view.update {
-            Some(v) => {
-                ui.label(format!("Version {} is ready.", text::clean(v, 20)));
-                if button(ui, "Get the update", Look::Main).clicked() {
-                    send = Some(Action::OpenUpdate);
-                }
+        ui.label(format!("You have version {}.", env!("CARGO_PKG_VERSION")));
+        match (&self.view.updating, &self.view.update) {
+            (Updating::Checking, _) => {
+                small(ui, "Looking for a new version.");
             }
-            None => {
-                ui.label(format!("You have version {}.", env!("CARGO_PKG_VERSION")));
+            (Updating::Downloading(part), _) => {
+                small(ui, "Downloading the update. You can keep using me.");
+                progress(ui, *part, "Update");
+            }
+            (Updating::Installing | Updating::Restart, _) => {
+                small(ui, "Installing. I close and open again by myself.");
+            }
+            (state, newer) => {
+                if let Updating::Failed(why) = state {
+                    ui.label(coloured(text::clean(why, 300), BODY, BAD));
+                }
+                ui.horizontal(|ui| match newer {
+                    Some(v) => {
+                        let name = format!("Update to {}", text::clean(v, 20));
+                        if button(ui, &name, Look::Main).clicked() {
+                            send = Some(Action::InstallUpdate);
+                        }
+                        if matches!(state, Updating::Failed(_))
+                            && button(ui, "Download page", Look::Ghost).clicked()
+                        {
+                            send = Some(Action::OpenUpdate);
+                        }
+                    }
+                    None => {
+                        if button(ui, "Check for updates", Look::Ghost).clicked() {
+                            send = Some(Action::CheckUpdate);
+                        }
+                    }
+                });
+                if newer.is_some() {
+                    small(
+                        ui,
+                        "Your settings, your voice print and the downloaded voice stay.",
+                    );
+                } else if *state == Updating::Newest {
+                    small(ui, "This is the newest version.");
+                }
             }
         }
         if let Some(a) = send {

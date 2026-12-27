@@ -556,7 +556,7 @@ fn safe_name(name: &str) -> bool {
         && !name.starts_with('.')
 }
 
-fn sha256_file(path: &Path) -> std::io::Result<String> {
+pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     use std::io::Read;
     let mut f = std::fs::File::open(path)?;
     let mut h = Sha256::new();

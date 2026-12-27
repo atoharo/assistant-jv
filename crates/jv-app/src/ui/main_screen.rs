@@ -456,7 +456,7 @@ impl App {
             }
         }
         if let Some(v) = &self.view.update {
-            let t = format!("Version {} is ready", text::clean(v, 20));
+            let t = format!("Update to version {}", text::clean(v, 20));
             let w = text_size(ui, &t, font(SMALL), f32::INFINITY).x + 4.0;
             let spot = Rect::from_min_size(pos2(r.max.x - w, r.min.y), vec2(w, r.height()));
             let hit = at(ui, spot, "update", |ui| {
@@ -465,7 +465,8 @@ impl App {
                 l.clicked()
             });
             if hit {
-                self.act(Action::OpenUpdate);
+                self.act(Action::InstallUpdate);
+                self.page = Page::Settings(Section::Account);
             }
         }
     }

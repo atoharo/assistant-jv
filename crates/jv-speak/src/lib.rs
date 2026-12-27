@@ -1,5 +1,5 @@
-//! The voice of Assistant JV: Kokoro's British `bm_george`, always ending its sentences low, heard
-//! as if from inside a metal can. Everything runs on this computer; what is said is never logged.
+//! The voice of Assistant JV: Kokoro's British `bm_george`, always ending its sentences low, close
+//! and very even, without any room or echo. Everything runs on this computer; what is said is never logged.
 //!
 //! ```no_run
 //! # async fn demo() -> anyhow::Result<()> {
@@ -21,7 +21,6 @@ mod numbers;
 mod pack;
 mod pitch;
 mod player;
-mod room;
 mod shape;
 
 pub use pack::{PACK_BYTES, PackStatus, VoicePack, install_pack, pack_status};
@@ -198,11 +197,8 @@ fn deeper(take: &[f32]) -> Vec<f32> {
         .collect()
 }
 
-/// How much of the can effect is in the voice.
-const METAL: f32 = 0.3;
-
-/// Level, pause, effect, loudness. The pause is long enough to hold the whole tail of the
-/// effect, so sentences can be made and played on their own.
+/// Level, pause, effect, loudness. The effect ends within the pause, so sentences can be made and
+/// played on their own.
 fn dress(mut take: Vec<f32>, pace: u32) -> Vec<f32> {
     if take.is_empty() {
         return take;
@@ -212,14 +208,9 @@ fn dress(mut take: Vec<f32>, pace: u32) -> Vec<f32> {
     let pause_ms = 210 + (take.len() * 10 / dsp::RATE as usize).min(30);
     let pause = pause_ms * dsp::RATE as usize / 1000 * 100 / pace.clamp(80, 120) as usize;
     take.resize(take.len() + pause, 0.0);
-    // Mostly the natural voice, with a little of the metal in it.
-    let mut metal = take.clone();
-    dsp::Can::new().process(&mut metal);
-    for (x, m) in take.iter_mut().zip(metal) {
-        *x = (1.0 - METAL) * *x + METAL * m;
-    }
+    dsp::Exact::new().process(&mut take);
     dsp::level_out(&mut take, dsp::RATE);
-    // The can rings on very quietly; end the pause in true silence.
+    // End the pause in true silence.
     let n = take.len();
     let fade = n.min(240);
     for (i, s) in take[n - fade..].iter_mut().enumerate() {
@@ -351,17 +342,6 @@ impl Voice {
         } else {
             1.0
         });
-    }
-
-    /// Like [`Voice::synthesize`], with the room around it: exactly what the loudspeaker plays.
-    pub fn synthesize_in_room(&self, text: &str) -> Result<Vec<f32>> {
-        let mut out = self.synthesize(text)?;
-        let mut room = room::Room::new(dsp::RATE);
-        out.resize(out.len() + dsp::RATE as usize, 0.0);
-        for x in &mut out {
-            *x = ((*x + room.step(*x)) * player::HEADROOM).clamp(-1.0, 1.0);
-        }
-        Ok(out)
     }
 
     /// The finished sound of `text`: 24 kHz mono, effect applied. Blocking.

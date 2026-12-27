@@ -453,7 +453,11 @@ impl Backend for Demo {
                 v.usage_limit = false;
             }
             // The demo opens nothing outside itself.
-            Action::OpenUrl(_) | Action::OpenUpdate | Action::Quit => {}
+            Action::OpenUrl(_)
+            | Action::OpenUpdate
+            | Action::CheckUpdate
+            | Action::InstallUpdate
+            | Action::Quit => {}
         }
     }
 

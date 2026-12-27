@@ -124,7 +124,8 @@ Version 2026-12-27.
 
 - Who receives it: GitHub and Hugging Face see your internet address, as with any download. The update check
   also tells GitHub the version of the app.
-- Why: to get the speech and voice models, and to tell you about a new version. You can turn the update check off.
+- Why: to get the speech and voice models, and to tell you about a new version and, when you choose "Update",
+  to download it. You can turn the update check off.
 - How long: the models stay on your computer until you delete them. GitHub and Hugging Face have their own rules.
 
 The app is not meant to write what you said, pictures of your screen or access tokens to its logs.

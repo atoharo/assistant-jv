@@ -54,7 +54,8 @@ struct Live {
     busy_connections: Vec<String>,
     /// `problem` is about the microphone, and goes away when listening works.
     listening_problem: bool,
-    update: Option<String>,
+    update: Option<update::Newer>,
+    updating: Updating,
     /// When the last task ended, so the list goes back to "Ready" by itself.
     ended: Option<Instant>,
 }
@@ -404,12 +405,12 @@ impl Engine {
         let me = self.me.clone();
         let gen_now = self.generation.load(Ordering::SeqCst);
         self.rt.spawn(async move {
-            if let Some(e) = me.upgrade()
-                && e.settings().check_updates
-                && let Some(v) = update::check().await
-            {
-                e.edit(|l| l.update = Some(v));
+            // This version works: what is left of the one before can go.
+            if let Some(e) = me.upgrade() {
+                let dir = e.dir.join("update");
+                let _ = tokio::task::spawn_blocking(move || update::tidy(&dir)).await;
             }
+            let mut looked: Option<Instant> = None;
             let mut refresh = Instant::now();
             let mut round = 0u32;
             loop {
@@ -424,6 +425,14 @@ impl Engine {
                     continue;
                 }
                 let Some(e) = me.upgrade() else { return };
+                if e.settings().check_updates
+                    && looked.is_none_or(|t| t.elapsed() > Duration::from_secs(6 * 3600))
+                {
+                    looked = Some(Instant::now());
+                    if let Ok(Some(n)) = update::check().await {
+                        e.edit(|l| l.update = Some(n));
+                    }
+                }
                 if e.generation.load(Ordering::SeqCst) != gen_now || !e.agreed() {
                     return;
                 }
@@ -736,7 +745,8 @@ impl Backend for Engine {
             } else {
                 vec![]
             },
-            update: l.update.clone(),
+            update: l.update.as_ref().map(|n| n.version.clone()),
+            updating: l.updating.clone(),
             activity: slow.activity,
             memories: self
                 .connect
@@ -881,6 +891,8 @@ impl Backend for Engine {
                 l.problem = None;
                 l.usage_limit = false;
             }),
+            Action::CheckUpdate => self.check_update(),
+            Action::InstallUpdate => self.install_update(),
             Action::OpenUpdate => {
                 let _ = permissions::open_url(update::RELEASES);
             }
@@ -892,6 +904,70 @@ impl Backend for Engine {
                 self.stop_listening();
             }
         }
+    }
+}
+
+impl Engine {
+    fn check_update(&self) {
+        let me = self.arc();
+        self.edit(|l| l.updating = Updating::Checking);
+        self.rt.spawn(async move {
+            let found = update::check().await;
+            me.edit(|l| {
+                l.updating = match found {
+                    Ok(Some(n)) => {
+                        l.update = Some(n);
+                        Updating::No
+                    }
+                    Ok(None) => Updating::Newest,
+                    Err(e) => Updating::Failed(e),
+                }
+            });
+        });
+    }
+
+    fn install_update(&self) {
+        let newer = {
+            let mut l = self.live.lock().unwrap();
+            if matches!(
+                l.updating,
+                Updating::Downloading(_) | Updating::Installing | Updating::Restart
+            ) {
+                return;
+            }
+            let Some(n) = l.update.clone() else { return };
+            l.updating = Updating::Downloading(0.0);
+            n
+        };
+        self.edit(|_| {});
+        let me = self.arc();
+        self.rt.spawn(async move {
+            let done = async {
+                let shown = std::sync::atomic::AtomicU32::new(0);
+                let file = update::download(&newer, &me.dir.join("update"), |part| {
+                    let percent = (part * 100.0) as u32;
+                    if shown.swap(percent, Ordering::Relaxed) != percent {
+                        me.edit(|l| l.updating = Updating::Downloading(part));
+                    }
+                })
+                .await?;
+                if me.is_running() || me.is_learning() {
+                    return Err("I am still working on something. Update when I am done.".into());
+                }
+                me.edit(|l| l.updating = Updating::Installing);
+                let v = newer.version.clone();
+                tokio::task::spawn_blocking(move || update::install(&file, &v))
+                    .await
+                    .map_err(|e| e.to_string())?
+            }
+            .await;
+            me.edit(|l| {
+                l.updating = match done {
+                    Ok(()) => Updating::Restart,
+                    Err(e) => Updating::Failed(e),
+                }
+            });
+        });
     }
 }
 

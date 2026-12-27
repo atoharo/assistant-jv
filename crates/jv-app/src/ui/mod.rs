@@ -59,6 +59,8 @@ pub struct App {
     holo: holo::Holo,
     orb: holo::Holo,
     fades: fade::Fades,
+    /// Closing for an update.
+    leaving: bool,
     was: Before,
     /// The system asks for less motion.
     still: bool,
@@ -95,6 +97,7 @@ impl App {
             holo: Default::default(),
             orb: Default::default(),
             fades: Default::default(),
+            leaving: false,
             was: Before {
                 running: false,
                 signing_in: view.account == Account::SigningIn,
@@ -121,6 +124,9 @@ impl App {
     /// the window is hidden.
     pub fn refresh(&mut self, ctx: &egui::Context) {
         self.view = self.backend.view();
+        if self.view.updating == Updating::Restart && !std::mem::replace(&mut self.leaving, true) {
+            self.quit(ctx); // the new version opens by itself
+        }
         let v = &self.view;
         self.edit.follow(&v.settings);
         let in_setup = setup::needed(v);

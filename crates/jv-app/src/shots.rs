@@ -243,6 +243,10 @@ fn scenes() -> Vec<(&'static str, View, &'static str)> {
         }), "s3"),
         ("settings-memory", r(), "s4"),
         ("settings-activity", r(), "s5"),
+        ("settings-updating", set(&|v| {
+            v.update = Some("1.1.0".into());
+            v.updating = Updating::Downloading(0.4);
+        }), "s6"),
         ("settings-account", set(&|v| v.update = Some("1.1.0".into())), "s6"),
         ("settings-about", r(), "s7"),
         ("settings-delete", r(), "delete"),

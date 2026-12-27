@@ -10,6 +10,10 @@
 # allow it in System Settings. The Windows installer is not signed.
 #   APPLE_CERTIFICATE (base64 .p12), APPLE_CERTIFICATE_PASSWORD, APPLE_ID, APPLE_TEAM_ID,
 #   APPLE_APP_PASSWORD  (sign with Developer ID, notarize and staple)
+#
+# Updates inside the app are checked against SHA256SUMS. With the secret UPDATE_SIGNING_KEY (an Ed25519
+# private key, PEM) that list is signed too, and apps built then accept only signed updates. Keep the key:
+# apps that know it can never be updated without it.
 name: release
 on:
   push:
@@ -34,6 +38,7 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
       msi: ${{ steps.v.outputs.msi }}
+      update_key: ${{ steps.key.outputs.public }}
     env:
       CARGO_ABOUT_VERSION: 0.9.3
       CARGO_ABOUT_SHA256: 3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4
@@ -61,6 +66,15 @@ jobs:
           echo "version=$v" >> "$GITHUB_OUTPUT"
           # An MSI version is numbers only: 1.2.3-rc1 becomes 1.2.3.
           echo "msi=${v%%-*}" >> "$GITHUB_OUTPUT"
+      - id: key
+        name: Public key for updates (only when the secret exists)
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          if [ -z "$UPDATE_SIGNING_KEY" ]; then echo "No key: updates are checked by checksum only."; exit 0; fi
+          public=$(openssl pkey -pubout -outform DER <<< "$UPDATE_SIGNING_KEY" | tail -c 32 | xxd -p -c 64)
+          test ${#public} -eq 64
+          echo "public=$public" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: stable
@@ -91,6 +105,7 @@ jobs:
     runs-on: macos-26
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
+      JV_UPDATE_KEY: ${{ needs.prepare.outputs.update_key }}
       MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -193,6 +208,7 @@ jobs:
     runs-on: windows-latest
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
+      JV_UPDATE_KEY: ${{ needs.prepare.outputs.update_key }}
       MSI_VERSION: ${{ needs.prepare.outputs.msi }}
       # The speech libraries are built with the static C runtime; use the same for the rest, so the
       # app also starts on a computer without the Visual C++ runtime.
@@ -268,7 +284,15 @@ jobs:
           pattern: installer-*
           merge-multiple: true
       - name: Checksums
-        run: cd dist && ls ./*.dmg ./*.msi && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+        run: cd dist && ls ./*.dmg ./*.msi && sha256sum -- *.dmg *.msi > SHA256SUMS && cat SHA256SUMS
+      - name: Sign the checksums (only when the secret exists)
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          if [ -z "$UPDATE_SIGNING_KEY" ]; then exit 0; fi
+          umask 077; printf '%s\n' "$UPDATE_SIGNING_KEY" > "$RUNNER_TEMP/key.pem"
+          openssl pkeyutl -sign -rawin -inkey "$RUNNER_TEMP/key.pem" -in dist/SHA256SUMS -out dist/SHA256SUMS.sig
+          rm "$RUNNER_TEMP/key.pem"
       - name: Draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

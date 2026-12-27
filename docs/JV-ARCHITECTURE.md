@@ -9,7 +9,7 @@ New crates:
 | Crate | Job |
 |---|---|
 | `jv-chatgpt` | Sign in with ChatGPT (open-source flow) and `ModelProvider` over the Responses API |
-| `jv-speak` | The voice: Kokoro `bm_george` through sherpa-onnx, the can effect, playback, download |
+| `jv-speak` | The voice: Kokoro `bm_george` through sherpa-onnx, its effect, playback, download |
 | `jv-connect` | MCP connections (Notion, or any other the person adds), local memory, daily briefing |
 | `jv-app` | The desktop app: `contract.rs` (UI <-> engine), hologram UI, engine, setup, legal |
 

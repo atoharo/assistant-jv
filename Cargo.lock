@@ -2258,7 +2258,7 @@ dependencies = [
 
 [[package]]
 name = "jv-app"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2274,6 +2274,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "raw-window-handle",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "tokio",

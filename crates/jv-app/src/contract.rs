@@ -173,6 +173,22 @@ pub struct Question {
     pub yes: String,
 }
 
+/// Looking for a newer version, and putting it in place.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Updating {
+    #[default]
+    No,
+    Checking,
+    /// Nothing newer was found.
+    Newest,
+    /// 0.0 to 1.0.
+    Downloading(f32),
+    Installing,
+    /// The new version is in place: close, and it opens by itself.
+    Restart,
+    Failed(String),
+}
+
 /// Learning the person's voice, so that they can leave out the name.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum KnownVoice {
@@ -225,6 +241,7 @@ pub struct View {
     pub connections: Vec<Connection>,
     /// A newer version, if there is one.
     pub update: Option<String>,
+    pub updating: Updating,
     /// Newest last: what was done, for the activity page.
     pub activity: Vec<(String, String)>,
     /// What the person asked to be remembered: (id, text).
@@ -268,6 +285,10 @@ pub enum Action {
     DeleteMyData,
     OpenUrl(String),
     DismissProblem,
+    CheckUpdate,
+    /// Download the newer version, put it in place and open it.
+    InstallUpdate,
+    /// The download page, when that does not work.
     OpenUpdate,
     /// The UI became small / large (the engine hides or shows its own overlays).
     Quit,
