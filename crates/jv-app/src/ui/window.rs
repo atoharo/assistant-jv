@@ -72,9 +72,9 @@ impl Shell {
         self.want
     }
 
-    /// Lets the person move the large window by an empty part of its header.
+    /// Lets the person move the large window by an empty part of it. The keyboard skips it.
     pub(super) fn drag_bar(&mut self, ui: &mut Ui, rect: Rect) {
-        let r = ui.interact(rect, ui.scope_id().with("move"), Sense::click_and_drag());
+        let r = ui.interact(rect, ui.scope_id().with("move"), Sense::CLICK | Sense::DRAG);
         if r.drag_started_by(egui::PointerButton::Primary) {
             ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
         }

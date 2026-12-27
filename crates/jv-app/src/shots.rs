@@ -26,7 +26,7 @@ struct Shot {
     view: View,
     /// A page or state of the UI itself; see `App::stage`.
     stage: &'static str,
-    /// 0 = colourful desktop, 1 = white page.
+    /// 0 = colourful desktop, 1 = white page, 2 = dark page.
     ground: u8,
 }
 
@@ -55,8 +55,21 @@ fn scenes() -> Vec<(&'static str, View, &'static str)> {
         text: "The email to the team is ready. Shall I send it?".into(),
         yes: "Yes, send it".into(),
     };
+    let newer = |v: &mut View| {
+        v.update = Some("1.1.0".into());
+        v.update_due = true;
+    };
+    let failed = |v: &mut View| {
+        newer(v);
+        v.updating = Updating::Failed(
+            "The download stopped. Check your internet connection and try again.".into(),
+        );
+    };
     let mut out = vec![
         ("main-idle", r(), ""),
+        ("main-typing", r(), "type"),
+        ("options-now", set(&steps), "now"),
+        ("options-muted", set(&|v| v.muted = true), "now"),
         (
             "main-speaking",
             set(&|v| {
@@ -116,15 +129,35 @@ fn scenes() -> Vec<(&'static str, View, &'static str)> {
             "",
         ),
         (
-            "main-empty",
+            "main-signed-out",
+            set(&|v| v.account = Account::SignedOut),
+            "",
+        ),
+        (
+            "main-no-permission",
+            set(&|v| v.microphone = Permission::Missing),
+            "",
+        ),
+        (
+            "options-empty",
             set(&|v| {
                 v.today.clear();
                 v.connections.clear();
-                v.account = Account::SignedOut;
-                v.update = Some("1.1.0".into());
+            }),
+            "now",
+        ),
+        ("main-update", set(&newer), ""),
+        (
+            "main-update-downloading",
+            set(&|v| {
+                newer(v);
+                v.updating = Updating::Downloading(0.4);
             }),
             "",
         ),
+        ("main-update-failed", set(&failed), ""),
+        ("small-update", set(&newer), "small"),
+        ("small-update-failed", set(&failed), "small"),
         (
             "main-problem",
             set(&|v| {
@@ -134,19 +167,24 @@ fn scenes() -> Vec<(&'static str, View, &'static str)> {
             "",
         ),
         (
-            "main-long",
+            "main-everything",
             set(&|v| {
-                v.mode = Mode::Speaking;
-                v.level = 0.6;
-                v.line = "Narito ang plano natin ngayong araw: tapusin muna ang reel edits, saka ang tawag ng 8:30, at iwan ang ibang gawain para bukas ng umaga.".into();
-                v.sub = "You asked for the details of every task. ".repeat(14);
-                v.today = (0..14)
-                    .map(|i| TodayItem {
-                        when: format!("{i}:30 PM"),
-                        what: "A task with a rather long name that wraps".into(),
-                        urgent: i == 0,
-                    })
-                    .collect();
+                newer(v);
+                v.problem = Some(
+                    "I lost the connection to ChatGPT. Check your Wi-Fi, then ask me again.".into(),
+                );
+            }),
+            "type",
+        ),
+        (
+            "main-asking-long",
+            set(&|v| {
+                v.mode = Mode::Asking;
+                v.question = Some(Question {
+                    text: "Delete 24 files from Downloads? They are: ".to_owned()
+                        + &"report-final-version.pdf, ".repeat(24),
+                    yes: "Yes, delete all 24 of these files".into(),
+                });
             }),
             "",
         ),
@@ -264,20 +302,21 @@ fn list() -> Vec<Shot> {
     for (w, h, scale) in [
         (1280.0, 800.0, 1.0),
         (1280.0, 800.0, 2.0),
-        (900.0, 600.0, 1.0),
+        (860.0, 580.0, 1.0),
+        (800.0, 600.0, 1.0),
         (1440.0, 900.0, 1.0),
         (1920.0, 1080.0, 1.0),
-        (900.0, 600.0, 2.0),
+        (860.0, 580.0, 2.0),
         (1920.0, 1080.0, 2.0),
     ] {
         for (name, view, stage) in scenes() {
             let small = name.starts_with("small");
-            let main_sizes = w == 1280.0 || (w == 900.0 && scale == 1.0);
+            let main_sizes = w == 1280.0 || (w == 800.0 && scale == 1.0);
             // the biggest sizes only for a few screens
             if !main_sizes
                 && !matches!(
                     name,
-                    "main-speaking" | "main-asking" | "setup-2-terms" | "settings-names"
+                    "main-speaking" | "main-asking" | "setup-2-terms" | "options-now"
                 )
             {
                 continue;
@@ -317,17 +356,29 @@ fn list() -> Vec<Shot> {
             ground: 1,
         });
     }
-    let mut view = ready_view();
-    view.mode = Mode::Speaking;
-    view.level = 0.8;
-    out.push(Shot {
-        name: "white-behind-small-2x".into(),
-        size: vec2(96.0, 96.0),
-        scale: 2.0,
-        view,
-        stage: "small",
-        ground: 1,
-    });
+    for (mode, name) in [
+        (Mode::Idle, "idle"),
+        (Mode::Listening, "listening"),
+        (Mode::Thinking, "thinking"),
+        (Mode::Working, "working"),
+        (Mode::Speaking, "speaking"),
+        (Mode::Asking, "asking"),
+        (Mode::Muted, "muted"),
+    ] {
+        for (ground, behind) in [(1, "white"), (2, "dark")] {
+            let mut view = ready_view();
+            view.mode = mode;
+            view.level = 0.6;
+            out.push(Shot {
+                name: format!("orb-{name}-{behind}"),
+                size: vec2(96.0, 96.0),
+                scale: 2.0,
+                view,
+                stage: "small",
+                ground,
+            });
+        }
+    }
     out
 }
 
@@ -336,6 +387,7 @@ struct Shots {
     list: Vec<Shot>,
     at: usize,
     frames: u32,
+    since: std::time::Instant,
     app: Option<App>,
     done: Arc<Mutex<Option<Arc<ColorImage>>>>,
     asked: bool,
@@ -359,6 +411,7 @@ pub fn run(mut options: eframe::NativeOptions, dir: String) -> eframe::Result {
                 list,
                 at: 0,
                 frames: 0,
+                since: std::time::Instant::now(),
                 app: None,
                 done: Default::default(),
                 asked: false,
@@ -370,8 +423,9 @@ pub fn run(mut options: eframe::NativeOptions, dir: String) -> eframe::Result {
 /// A blurred desktop: soft patches of colour, like windows out of focus.
 fn desktop(ui: &Ui, r: Rect, ground: u8, dim: f32) {
     let p = ui.painter();
-    if ground == 1 {
-        p.rect_filled(r, 0.0, Color32::from_gray((255.0 * dim) as u8));
+    if ground > 0 {
+        let page = if ground == 1 { 255.0 } else { 24.0 };
+        p.rect_filled(r, 0.0, Color32::from_gray((page * dim) as u8));
         return;
     }
     let (nx, ny) = (24u32, 16u32);
@@ -420,6 +474,7 @@ impl eframe::App for Shots {
             app.stage(shot.stage);
             self.app = Some(app);
             self.frames = 0;
+            self.since = std::time::Instant::now();
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(shot.size));
         let app = self.app.as_mut().unwrap();
@@ -431,7 +486,8 @@ impl eframe::App for Shots {
         app.refresh(&ctx);
         app.window.glass = true;
         app.screen(ui);
-        if self.frames > 14 && !self.asked {
+        // Long enough for every change of state to end.
+        if self.frames > 14 && self.since.elapsed().as_millis() > 1300 && !self.asked {
             self.asked = true;
             let done = self.done.clone();
             ctx.request_screenshot(move |img| *done.lock().unwrap() = Some(img));

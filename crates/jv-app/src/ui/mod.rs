@@ -16,6 +16,7 @@ mod small;
 mod tests;
 mod text;
 mod theme;
+mod update;
 mod widgets;
 mod window;
 
@@ -54,7 +55,9 @@ pub struct App {
     dialog: Option<Dialog>,
     setup: setup::Setup,
     edit: settings::Edit,
-    /// "Or type here".
+    /// The text field of the main screen: open, just closed, and what is in it.
+    typing: bool,
+    closed_field: bool,
     input: String,
     holo: holo::Holo,
     orb: holo::Holo,
@@ -93,6 +96,8 @@ impl App {
             dialog: None,
             setup: setup::Setup::new(&view),
             edit: settings::Edit::new(&view.settings),
+            typing: false,
+            closed_field: false,
             input: String::new(),
             holo: Default::default(),
             orb: Default::default(),
@@ -173,6 +178,9 @@ impl App {
     pub fn screen(&mut self, ui: &mut Ui) {
         let size = self.window.size();
         self.fades.begin(ui.input(|i| i.time), self.still);
+        if !self.view.update_due {
+            self.fades.gone("update");
+        }
         let seen = self.fades.of("window", &format!("{size:?}"));
         match size {
             window::Size::Small => {
@@ -218,7 +226,8 @@ impl App {
             self.window.glass,
             time,
         );
-        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape)) && !ui.ctx().text_edit_focused();
+        let mut esc =
+            ui.input(|i| i.key_pressed(egui::Key::Escape)) && !ui.ctx().text_edit_focused();
         let in_setup = setup::needed(&self.view);
         if self.doc.is_some() {
             if self.reader(ui, rect) || esc {
@@ -232,6 +241,8 @@ impl App {
                 Page::Main => self.main_screen(ui, rect),
                 Page::Settings(s) => self.settings_screen(ui, rect, s),
             }
+            // An Escape that closed the text field has done its work.
+            esc &= !std::mem::take(&mut self.closed_field);
             if esc && !dialog {
                 match self.page {
                     Page::Main => self.window.go(window::Size::Small),
@@ -372,7 +383,7 @@ fn picture(ui: &mut Ui, rect: Rect, name: &str) {
     r.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Image, true, name));
 }
 
-/// The word above the big line.
+/// The state in words, for screen readers.
 fn status_word(v: &View) -> &'static str {
     match v.mode {
         Mode::Idle => "Ready",
@@ -418,6 +429,8 @@ impl App {
             About,
         ];
         match name {
+            "now" => self.page = Page::Settings(Now),
+            "type" => self.typing = true,
             "large" => self.was.running = true,
             "small" => self.window.go(window::Size::Small),
             "menu" => {

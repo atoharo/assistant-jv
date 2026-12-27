@@ -40,6 +40,19 @@ impl Fades {
         1.0 - (1.0 - t).powi(3)
     }
 
+    /// How visible something is that has just come, 0.0 to 1.0. It starts again after `gone`.
+    pub fn first(&mut self, place: &'static str) -> f32 {
+        let now = self.now;
+        self.shown
+            .entry(place)
+            .or_insert_with(|| (place.into(), now));
+        self.of(place, place)
+    }
+
+    pub fn gone(&mut self, place: &'static str) {
+        self.shown.remove(place);
+    }
+
     pub fn busy(&self) -> bool {
         !self.still && self.shown.values().any(|(_, t)| self.now - t < FADE)
     }
@@ -66,5 +79,17 @@ mod tests {
         f.begin(11.0, true);
         assert_eq!(f.of("a", "Something else"), 1.0);
         assert!(!f.busy());
+    }
+
+    #[test]
+    fn what_comes_fades_in_each_time_it_comes() {
+        let mut f = Fades::default();
+        for at in [10.0, 20.0] {
+            f.begin(at, false);
+            assert_eq!(f.first("card"), 0.0);
+            f.begin(at + 1.0, false);
+            assert_eq!(f.first("card"), 1.0);
+            f.gone("card");
+        }
     }
 }

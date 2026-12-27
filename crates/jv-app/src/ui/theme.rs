@@ -221,7 +221,7 @@ pub fn paint_glass(p: &Painter, rect: Rect, radius: f32, glass: f32, see_through
 }
 
 /// Points around a rounded rectangle, with points along the straight sides too.
-fn outline(rect: Rect, radius: f32) -> Vec<Pos2> {
+pub fn outline(rect: Rect, radius: f32) -> Vec<Pos2> {
     let r = radius.min(rect.width() / 2.0).min(rect.height() / 2.0);
     let inner = rect.shrink(r);
     let corners = [
