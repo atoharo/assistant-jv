@@ -1050,3 +1050,30 @@ async fn a_poisoned_answer_cannot_send_anything_without_a_yes() {
     );
     assert!(!m.lock().unwrap().calls.iter().any(|c| c.0 == "send_email"));
 }
+
+#[test]
+fn one_unreadable_entry_does_not_cost_the_other_connections_and_memories() {
+    let d = dir();
+    let folder = d.0.join("connect");
+    std::fs::create_dir_all(&folder).unwrap();
+    let connections = json!({"list": [
+        {"id": "a", "name": "Notes", "url": "https://a.example/mcp", "kind": "mcp", "on": true,
+         "tools": "another version", "sign_in": ["x", null]},
+        {"id": "b", "name": "New", "url": "https://b.example", "kind": "from_the_future"},
+        {"id": "c", "name": "Mine", "url": "https://c.example/x.ics", "kind": "calendar", "on": true},
+    ], "hidden": ["notion"]});
+    std::fs::write(folder.join(CONNECTIONS), connections.to_string()).unwrap();
+    let memories = json!([{"id": "1", "text": "Tea, not coffee", "at": 5}, {"id": 2}]);
+    std::fs::write(folder.join(MEMORY), memories.to_string()).unwrap();
+    // The second start finds the same.
+    for _ in 0..2 {
+        let c = open(&d);
+        let state = c.state();
+        let find = |id: &str| state.conns.list.iter().find(|x| x.id == id);
+        assert!(find("a").is_some_and(|a| a.on && a.tools.is_empty() && a.sign_in.is_some()));
+        assert!(find("b").is_none() && find("c").is_some_and(|c| c.on));
+        assert_eq!(state.conns.hidden, ["notion"]);
+        assert_eq!(state.memories.len(), 1);
+    }
+    assert!(folder.join("connections.json.damaged").exists());
+}

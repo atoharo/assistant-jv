@@ -246,6 +246,33 @@ fn token_file(id: &str) -> String {
     format!("sign-in-{id}.json")
 }
 
+/// Keep every connection that can be read. What the app can find out again (the tools, how to ask
+/// for the briefing) is left out where it is the part that cannot.
+fn readable_connections(v: Value) -> Option<Connections> {
+    let mut entries = v.get("list")?.clone();
+    for e in entries.as_array_mut()?.iter_mut() {
+        let Some(o) = e.as_object_mut() else {
+            continue;
+        };
+        for again in ["problem", "sign_in", "briefing", "tools"] {
+            let mut alone = serde_json::json!({"id": "", "name": "", "url": "", "kind": "mcp"});
+            if let Some(v) = o.get(again) {
+                alone[again] = v.clone();
+            }
+            if Saved::deserialize(&alone).is_err() {
+                o.remove(again);
+            }
+        }
+    }
+    Some(Connections {
+        list: store::readable(&entries)?,
+        hidden: v
+            .get("hidden")
+            .and_then(store::readable)
+            .unwrap_or_default(),
+    })
+}
+
 fn hash(tools: &[ToolDef]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::hash::DefaultHasher::new();
@@ -292,7 +319,7 @@ impl Connect {
 
     fn open_with(dir: &Path, limits: Limits, tz: Tz, sign_in_wait: Duration) -> Result<Self> {
         let store = Store::open(dir.join("connect"))?;
-        let mut conns: Connections = store.load(CONNECTIONS);
+        let mut conns: Connections = store.load_list(CONNECTIONS, readable_connections);
         add_suggestions(&mut conns);
         let tokens = conns
             .list
@@ -304,7 +331,7 @@ impl Connect {
         let state = State {
             conns,
             tokens,
-            memories: store.load(MEMORY),
+            memories: store.load_list(MEMORY, |v| store::readable(&v)),
             activity: store.load(ACTIVITY),
             alerts: store.load(ALERTS),
             calendars: HashMap::new(),

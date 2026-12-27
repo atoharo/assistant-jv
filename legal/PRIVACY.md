@@ -129,7 +129,8 @@ Version 2026-12-27.2.
 ### Damaged files
 
 - Where: if a file with settings, notes or connections cannot be read, the app sets it aside in its folder, with
-  "damaged" in its name, and starts a new one.
+  "damaged" in its name, and starts a new one with what could be read. It also keeps one spare copy of your
+  settings, so that they are not lost.
 - Who receives it: nobody.
 - Why: so that what was in it is not lost.
 - How long: until you choose "Delete my data" or delete the file yourself. It can still hold what the old file

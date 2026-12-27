@@ -50,6 +50,26 @@ impl Store {
         Ok(())
     }
 
+    /// [`load`](Self::load) for a list of things: when some of it cannot be read (another version
+    /// wrote it), the rest is kept, and the file as it was stays next to it.
+    pub fn load_list<T: DeserializeOwned + Default>(
+        &self,
+        name: &str,
+        pick: impl Fn(serde_json::Value) -> Option<T>,
+    ) -> T {
+        let path = self.dir.join(name);
+        if let Ok(bytes) = std::fs::read(&path)
+            && serde_json::from_slice::<T>(&bytes).is_err()
+            && let Some(v) = serde_json::from_slice(&bytes).ok().and_then(pick)
+        {
+            tracing::warn!("a part of {name} could not be read");
+            // The copy keeps the rights of the file: only this person can read it.
+            let _ = std::fs::copy(&path, self.dir.join(format!("{name}.damaged")));
+            return v;
+        }
+        self.load(name)
+    }
+
     /// The saved value, or the default when there is none. A damaged file is set aside, not
     /// overwritten.
     pub fn load<T: DeserializeOwned + Default>(&self, name: &str) -> T {
@@ -94,6 +114,12 @@ impl Store {
             _ => Ok(()),
         }
     }
+}
+
+/// The entries of a list that can be read.
+pub fn readable<T: DeserializeOwned>(list: &serde_json::Value) -> Option<Vec<T>> {
+    let one = |v: &serde_json::Value| T::deserialize(v).ok();
+    Some(list.as_array()?.iter().filter_map(one).collect())
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
