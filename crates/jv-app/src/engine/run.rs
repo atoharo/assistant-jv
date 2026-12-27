@@ -89,6 +89,9 @@ impl Engine {
         c.agent.settle_max_ms = 700;
         // Small text and buttons stay readable.
         c.agent.max_image_side = 1536;
+        // A question is answered sooner without a picture, and each picture is uploaded only once.
+        c.agent.picture_when_needed = true;
+        c.agent.keep_images = 1;
         c.agent.system_prompt = Some(format!(
             "{}{}",
             DEFAULT_SYSTEM_PROMPT
@@ -225,6 +228,7 @@ impl Engine {
         });
         let me = self.arc();
         let id = session.id();
+        let session = session.clone();
         let (past, mut rx) = session.subscribe();
         self.rt.spawn(async move {
             let mut last_said = Said::default();
@@ -245,6 +249,9 @@ impl Engine {
             }
             drop(c);
             me.edit(|l| {
+                if session.state() == SessionState::Finished {
+                    l.pace = words::pace(&session.pace());
+                }
                 l.thinking = false;
                 l.ended = Some(Instant::now());
             });
