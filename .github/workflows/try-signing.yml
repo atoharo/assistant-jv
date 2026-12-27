@@ -1,0 +1,62 @@
+name: try-signing
+on:
+  push:
+    branches: [try-signing]
+permissions:
+  contents: read
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Permission given to version 1 counts for version 2
+        run: |
+          set -x
+          csrutil status || true
+          ID=io.github.atoharo.trial
+          make_app() { # folder, text
+            mkdir -p "$1/Trial.app/Contents/MacOS"
+            printf '#import <AVFoundation/AVFoundation.h>\n#include <ApplicationServices/ApplicationServices.h>\n#include <stdio.h>\nint main(void){FILE*f=fopen("/tmp/answer","w");fprintf(f,"%s trusted=%%d screen=%%d mic=%%ld",AXIsProcessTrusted(),CGPreflightScreenCaptureAccess(),(long)[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio]);fclose(f);return 0;}' "$2" > t.m
+            clang t.m -framework AVFoundation -framework ApplicationServices -o "$1/Trial.app/Contents/MacOS/trial"
+            printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>%s</string><key>CFBundleExecutable</key><string>trial</string><key>CFBundlePackageType</key><string>APPL</string><key>LSUIElement</key><true/><key>NSMicrophoneUsageDescription</key><string>test</string></dict></plist>' "$ID" > "$1/Trial.app/Contents/Info.plist"
+          }
+          { set +x; } 2>/dev/null
+          MAC_SIGNING_KEY=$(bash packaging/macos/make-signing-key.sh --print); export MAC_SIGNING_KEY
+          id=$(bash packaging/macos/use-signing-key.sh); unset MAC_SIGNING_KEY
+          set -x
+          security find-identity -p codesigning "$RUNNER_TEMP/signing.keychain"
+          for v in 1 2; do
+            make_app own$v own$v; codesign --force --options runtime --entitlements packaging/macos/entitlements.plist --timestamp=none --sign "$id" own$v/Trial.app
+            make_app adhoc$v adhoc$v; codesign --force --options runtime --entitlements packaging/macos/entitlements.plist --sign - adhoc$v/Trial.app
+          done
+          # As on a computer that has never seen the certificate.
+          security delete-keychain "$RUNNER_TEMP/signing.keychain"
+          for a in own1 own2 adhoc1 adhoc2; do codesign --verify --strict --verbose=2 $a/Trial.app; codesign -d -r- $a/Trial.app; done
+          try() { # signed how
+            rm -rf /Applications/Trial.app; cp -R "$1"1/Trial.app /Applications/
+            need=$(codesign -d -r- /Applications/Trial.app 2>/dev/null | sed -n 's/^.*designated => //p')
+            printf '%s' "$need" | csreq -r- -b need.bin
+            hex=$(xxd -p need.bin | tr -d '\n')
+            for s in kTCCServiceAccessibility kTCCServiceScreenCapture; do
+              sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "INSERT OR REPLACE INTO access (service,client,client_type,auth_value,auth_reason,auth_version,csreq,indirect_object_identifier,flags,last_modified) VALUES('$s','$ID',0,2,4,1,X'$hex','UNUSED',0,strftime('%s','now'));"
+            done
+            sqlite3 "$HOME/Library/Application Support/com.apple.TCC/TCC.db" "INSERT OR REPLACE INTO access (service,client,client_type,auth_value,auth_reason,auth_version,csreq,indirect_object_identifier,flags,last_modified) VALUES('kTCCServiceMicrophone','$ID',0,2,2,1,X'$hex','UNUSED',0,strftime('%s','now'));"
+            sudo killall tccd || true; sleep 2
+            for v in 1 2; do
+              rm -rf /Applications/Trial.app /tmp/answer; cp -R "$1$v/Trial.app" /Applications/
+              open -W /Applications/Trial.app || true; sleep 1
+              { set +x; } 2>/dev/null; echo "RESULT ${{ matrix.os }}: $(cat /tmp/answer)"; set -x
+            done
+          }
+          try own
+          try adhoc
+          tccutil reset All "$ID"
+          rm -f /tmp/answer; open -W /Applications/Trial.app || true; sleep 1
+          { set +x; } 2>/dev/null; echo "RESULT ${{ matrix.os }}: after reset $(cat /tmp/answer)"
