@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.5
+
+- Permissions on a Mac after an update: "Allow" now clears the entry of the version before, which looked switched on
+  but did not count. A "Restart now" button next to it.
+
 ## 1.0.4
 
 - Does the whole request: saying "I will open it" no longer counts as done, every part is checked before finishing,

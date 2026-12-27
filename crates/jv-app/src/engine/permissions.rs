@@ -73,9 +73,35 @@ pub fn ask_microphone(engine: Weak<Engine>) {
     });
 }
 
+#[cfg(target_os = "macos")]
+static SCREEN_CLEARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static CONTROL_CLEARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// macOS ties a permission to one exact build when the app has no Developer ID. After an update the
+/// switch in System Settings still looks on, but it belongs to the version before, and turning it off
+/// and on does not help. So the app's own old entry is removed before asking again.
+///
+/// Once per start only: a new screen permission counts after a restart, and must not be removed by a
+/// second press.
+#[cfg(target_os = "macos")]
+fn forget_old_grant(service: &str, cleared: &std::sync::atomic::AtomicBool, now: Permission) {
+    if now != Permission::Missing || cleared.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let done = std::process::Command::new("/usr/bin/tccutil")
+        .args(["reset", service, "io.github.atoharo.assistant-jv"])
+        .stdin(std::process::Stdio::null())
+        .output();
+    if !done.as_ref().is_ok_and(|o| o.status.success()) {
+        tracing::warn!("the old {service} permission could not be cleared: {done:?}");
+    }
+}
+
 pub fn ask_screen() {
     #[cfg(target_os = "macos")]
     {
+        forget_old_grant("ScreenCapture", &SCREEN_CLEARED, screen());
         // Puts the app in the list; the switch itself is in the settings.
         veilrig_platform::macos::request_screen_recording();
         open_pane(SCREEN_PANE);
@@ -85,6 +111,7 @@ pub fn ask_screen() {
 pub fn ask_control() {
     #[cfg(target_os = "macos")]
     {
+        forget_old_grant("Accessibility", &CONTROL_CLEARED, control());
         veilrig_platform::macos::request_accessibility();
         open_pane(CONTROL_PANE);
     }

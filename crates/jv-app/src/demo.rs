@@ -456,6 +456,7 @@ impl Backend for Demo {
             Action::OpenUrl(_)
             | Action::OpenUpdate
             | Action::CheckUpdate
+            | Action::Restart
             | Action::InstallUpdate
             | Action::Quit => {}
         }

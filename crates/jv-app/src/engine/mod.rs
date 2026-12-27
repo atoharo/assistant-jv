@@ -783,8 +783,16 @@ impl Backend for Engine {
                 self.boot();
             }
             Action::AskMicrophone => permissions::ask_microphone(self.me.clone()),
-            Action::AskScreen => permissions::ask_screen(),
-            Action::AskControl => permissions::ask_control(),
+            Action::AskScreen => {
+                self.rt.spawn_blocking(permissions::ask_screen);
+            }
+            Action::AskControl => {
+                self.rt.spawn_blocking(permissions::ask_control);
+            }
+            Action::Restart => match update::restart() {
+                Ok(()) => self.edit(|l| l.updating = Updating::Restart),
+                Err(e) => self.fail(&e),
+            },
             Action::DownloadSpeech => self.download_speech(),
             Action::LearnVoice => self.learn_voice(),
             Action::CancelLearnVoice => self.cancel_learning(),

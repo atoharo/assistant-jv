@@ -1,7 +1,7 @@
 [package]
 name = "jv-app"
 description = "Assistant JV: the desktop app (hologram, setup, legal, settings)"
-version = "1.0.4"
+version = "1.0.5"
 edition.workspace = true
 license.workspace = true
 publish = false

@@ -289,6 +289,8 @@ pub enum Action {
     OpenUrl(String),
     DismissProblem,
     CheckUpdate,
+    /// Close and open again: macOS gives some permissions only to a fresh start.
+    Restart,
     /// Download the newer version, put it in place and open it.
     InstallUpdate,
     /// The download page, when that does not work.

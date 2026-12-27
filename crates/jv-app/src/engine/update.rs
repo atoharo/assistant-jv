@@ -235,6 +235,17 @@ pub fn install(file: &Path, version: &str) -> Result<(), String> {
     }
 }
 
+/// Open the app again as soon as this one has closed.
+pub fn restart() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    return mac::this_app().and_then(|app| {
+        // Nothing to put back: a path that never exists.
+        mac::reopen(&app, Path::new("/nonexistent"), std::process::id(), 0)
+    });
+    #[cfg(not(target_os = "macos"))]
+    Err("Close the app and open it again.".into())
+}
+
 /// After a start that worked: the version before is not needed any more.
 pub fn tidy(dir: &Path) {
     let _ = std::fs::remove_dir_all(dir);

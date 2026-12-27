@@ -361,6 +361,15 @@ impl App {
                 }
             });
         }
+        small(
+            ui,
+            "After an update, the switch in System Settings can look on although it belongs to the version \
+             before. Press Allow here first, then turn the switch on, then restart me.",
+        );
+        ui.add_space(6.0);
+        if button(ui, "Restart now", Look::Ghost).clicked() {
+            self.act(Action::Restart);
+        }
         ui.add_space(14.0);
     }
 
