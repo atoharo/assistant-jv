@@ -1229,7 +1229,8 @@ mod tests {
                     r#"[
                 {"text": "I will scroll down.", "tool_calls": [{"name": "scroll", "input": {"x": 200, "y": 200, "direction": "down", "amount": 3}}]},
                 {"tool_calls": [{"name": "remember", "input": {"text": "The report goes out on Friday."}}]},
-                {"text": "All done, the report is noted."}
+                {"text": "All done, the report is noted."},
+                {"tool_calls": [{"name": "done", "input": {"summary": ""}}]}
             ]"#,
                 )
                 .unwrap(),

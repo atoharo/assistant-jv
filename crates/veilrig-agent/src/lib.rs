@@ -1235,6 +1235,10 @@ impl Runner {
                 }
             };
             let mut stream = match connected {
+                // Only the check whether anything is left failed: the answer is there already.
+                Connect::Stream(Err(_)) if asked_if_done && !answer.is_empty() => {
+                    return Ok(Outcome::Finished(answer));
+                }
                 Connect::Stream(s) => {
                     let s = s?;
                     self.transport_ms = Some(request_sent.elapsed().as_millis() as u64);
@@ -1284,6 +1288,9 @@ impl Runner {
                         Flow::Continue => {}
                     },
                     Ev::Chunk(None) => break,
+                    Ev::Chunk(Some(Err(_))) if asked_if_done && !answer.is_empty() => {
+                        return Ok(Outcome::Finished(answer));
+                    }
                     Ev::Chunk(Some(Err(e))) => return Err(e),
                     Ev::Chunk(Some(Ok(chunk))) => match chunk {
                         ModelChunk::TextDelta(t) => {
@@ -1743,5 +1750,13 @@ mod pause_tests {
         assert!(
             seen(1).contains("show me the first report") && seen(1).contains("The first is open.")
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lost_connection_after_the_answer_does_not_spoil_it() {
+        let p = Arc::new(MockProvider::new(vec![turn("It is Paris.", &[])]));
+        let a = Agent::new(Arc::new(MockPlatform::new(200, 100)), p, careful());
+        let s = a.start("what is the capital of France?", StartOptions::default());
+        assert_eq!(s.wait().await.summary.as_deref(), Some("It is Paris."));
     }
 }
