@@ -980,6 +980,94 @@ pub fn sounds_like_request(text: &str) -> bool {
         || (text.trim_end().ends_with('?') && !first.is_empty())
 }
 
+/// Does this add to, or change, something that is being done ("also ...", "I also want ...",
+/// "no, the blue one", "dagdagan mo ...")? Only the beginning counts. `to_him`: it was said right
+/// into the assistant's words, so a plain wish ("I want ...", "yung blue") counts as well.
+pub fn is_addition(text: &str, to_him: bool) -> bool {
+    const BEGINS: &[&str] = &[
+        "also",
+        "i also",
+        "i want it",
+        "i would also",
+        "i d also",
+        "and also",
+        "and add",
+        "and make",
+        "and put",
+        "and i want",
+        "and i also",
+        "but also",
+        "but make",
+        "instead",
+        "no not",
+        "no the",
+        "no make",
+        "no use",
+        "not that",
+        "not the",
+        "wait make",
+        "wait also",
+        "one more thing",
+        "pati",
+        "at saka",
+        "dagdag",
+        "dagdagan",
+        "idagdag",
+        "hindi yung",
+        "hindi ganyan",
+        "palitan",
+        "imbes",
+        "sa halip",
+    ];
+    const WISHES: &[&str] = &[
+        "i want",
+        "i need",
+        "i would",
+        "i d like",
+        "i prefer",
+        "i mean",
+        "i meant",
+        "and then",
+        "but i",
+        "plus",
+        "no i",
+        "no that",
+        "no it",
+        "actually",
+        "wait i",
+        "wait no",
+        "change",
+        "use",
+        "with",
+        "without",
+        "saka",
+        "tapos",
+        "gusto ko",
+        "ayaw ko",
+        "ayoko",
+        "hindi yan",
+        "hindi iyan",
+        "yung",
+        "gawin mo",
+    ];
+    let t = crate::audio::normalize(text);
+    let t = t
+        .split(' ')
+        .skip_while(|w| {
+            matches!(
+                *w,
+                "um" | "uh" | "oh" | "ah" | "ok" | "okay" | "oy" | "hey" | "teka" | "so"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let begins = |list: &[&str]| {
+        list.iter()
+            .any(|b| t.strip_prefix(b).is_some_and(|r| r.starts_with(' ')))
+    };
+    begins(BEGINS) || t.ends_with(" instead") || (to_him && begins(WISHES))
+}
+
 /// Only thanks or a reaction ("salamat", "okay", "haha"): nothing to act on, even right after the
 /// assistant spoke.
 pub fn is_courtesy(text: &str) -> bool {
@@ -1120,6 +1208,36 @@ mod tests {
 
     fn h() -> HeuristicDecider {
         HeuristicDecider::new(vec!["veilrig".into()])
+    }
+
+    #[test]
+    fn additions_are_told_from_talk() {
+        for t in [
+            "I also want a human riding the horse.",
+            "Also, make it brown",
+            "and add a saddle",
+            "a white one instead",
+            "No, the blue one.",
+            "um, dagdagan mo ng tao",
+            "Pati yung kabayo",
+        ] {
+            assert!(is_addition(t, false), "{t}");
+        }
+        for t in [
+            "I want a rider on it",
+            "yung blue na lang",
+            "use the other file",
+        ] {
+            assert!(is_addition(t, true) && !is_addition(t, false), "{t}");
+        }
+        for t in [
+            "the soup is ready",
+            "He also said no",
+            "also",
+            "ang ganda ng kabayo",
+        ] {
+            assert!(!is_addition(t, true), "{t}");
+        }
     }
 
     #[test]

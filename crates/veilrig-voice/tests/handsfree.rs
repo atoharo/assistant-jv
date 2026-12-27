@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use veilrig_agent::Agent;
 use veilrig_core::action::Action;
-use veilrig_core::audio::{Pcm, Quick, SAMPLE_RATE, Stt, Tts, VoiceCommand};
+use veilrig_core::audio::{Pcm, Quick, SAMPLE_RATE, Stt, Tts, VoiceCommand, said_meanwhile};
 use veilrig_core::config::{BargeIn, Config, SpeedProfile, VoiceConfig};
 use veilrig_core::confirm::ConfirmBroker;
 use veilrig_core::event::{Event, SessionState};
@@ -393,14 +393,13 @@ async fn while_he_works_only_the_name_or_a_stop_reaches_him() {
         .events()
         .iter()
         .filter_map(|e| match e {
-            Event::UserMessage { text } if text.contains("correction") => Some(text.clone()),
+            Event::UserMessage { text } if text.contains("do the long thing") => {
+                Some(said_meanwhile(text).to_string())
+            }
             _ => None,
         })
         .collect();
-    assert_eq!(
-        steered,
-        ["Previous request: do the long thing; correction: use the blue one"]
-    );
+    assert_eq!(steered, ["use the blue one"]);
     assert!(o.events.contains(&VoiceEvent::Command(VoiceCommand::Stop)));
     assert!(!format!("{:?}", o.events).contains("lunch"));
 }
@@ -1022,4 +1021,360 @@ async fn a_yes_leaves_time_to_take_it_back() {
         o.events
     );
     assert!(!q.join().unwrap());
+}
+
+// ---- talking over him -------------------------------------------------------------------------
+
+/// A loudspeaker, a microphone and the air between them. His voice comes back late and quieter,
+/// and somebody else can talk over it. Runs at real speed.
+#[derive(Default)]
+struct Air {
+    state: Mutex<AirState>,
+}
+
+#[derive(Default)]
+struct AirState {
+    speaking: bool,
+    paused: bool,
+    /// Samples of him that were heard.
+    said: usize,
+    /// What left the loudspeaker, for the echo.
+    out: Vec<f32>,
+    played: Vec<veilrig_core::playback::Played>,
+    dropped: bool,
+}
+
+/// How long his answer is, in samples.
+const ANSWER: usize = 7 * SAMPLE_RATE as usize;
+
+#[async_trait::async_trait]
+impl Tts for Air {
+    fn name(&self) -> &str {
+        "air"
+    }
+    async fn speak(&self, _: &str) -> veilrig_core::Result<()> {
+        self.state.lock().unwrap().speaking = true;
+        while self.state.lock().unwrap().speaking {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok(())
+    }
+    fn pause(&self) {
+        self.state.lock().unwrap().paused = true;
+    }
+    fn resume(&self) {
+        self.state.lock().unwrap().paused = false;
+    }
+    fn stop(&self) {
+        let mut s = self.state.lock().unwrap();
+        (s.speaking, s.dropped) = (false, true);
+    }
+    fn take_played(&self, out: &mut Vec<veilrig_core::playback::Played>) -> bool {
+        out.append(&mut self.state.lock().unwrap().played);
+        true
+    }
+}
+
+/// Syllables of changing pitch and loudness.
+fn babble(i: usize, hz: f32) -> f32 {
+    let t = i as f32 / SAMPLE_RATE as f32;
+    let k = (t / 0.21) as usize;
+    let part = (t / 0.21).fract();
+    if part > 0.8 || k % 9 == 7 {
+        return 0.0;
+    }
+    let f = hz * (1.0 + 0.1 * (k * 7 % 5) as f32);
+    let loud = 0.12 + 0.05 * (k * 3 % 4) as f32;
+    let sum: f32 = (1..18)
+        .map(|h| (std::f32::consts::TAU * f * h as f32 * t).sin() / (1.0 + ((h + k) % 6) as f32))
+        .sum();
+    loud * (std::f32::consts::PI * part / 0.8).sin() * sum
+}
+
+struct Talk {
+    from_ms: usize,
+    ms: usize,
+}
+
+struct Heard {
+    events: Vec<(Duration, VoiceEvent)>,
+    air: Arc<Air>,
+    session: Option<veilrig_agent::Session>,
+}
+
+impl Heard {
+    fn at(&self, want: &VoiceEvent) -> Option<Duration> {
+        self.events.iter().find(|(_, e)| e == want).map(|(t, _)| *t)
+    }
+    fn has(&self, want: &VoiceEvent) -> bool {
+        self.at(want).is_some()
+    }
+    fn complete(&self) -> bool {
+        let s = self.air.state.lock().unwrap();
+        s.said >= ANSWER && !s.dropped
+    }
+}
+
+const HIS_WORDS: &str = "The horse is almost ready and the legs are next";
+
+/// He gives a long answer; the others talk at their times. Returns after `ms`.
+async fn over_the_air(
+    c: impl FnOnce(VoiceController) -> VoiceController,
+    ag: Agent,
+    stt: Arc<Script>,
+    echo: f32,
+    others: Vec<Talk>,
+    ms: usize,
+) -> Heard {
+    let air = Arc::new(Air::default());
+    let speaker = Arc::new(Speaker::new(air.clone(), 500));
+    let cfg = VoiceConfig {
+        barge_in: BargeIn::Auto,
+        ..cfg()
+    };
+    let c = c(VoiceController::new(ag, stt, cfg).with_speaker(speaker.clone()));
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (etx, mut erx) = mpsc::unbounded_channel();
+    let a = air.clone();
+    let start = std::time::Instant::now();
+    let feed = tokio::spawn(async move {
+        let mut meter = veilrig_core::playback::LevelMeter::new(SAMPLE_RATE);
+        let delay = 90 * 16;
+        for n in 0..ms / 20 {
+            if n == 15 {
+                speaker.say(HIS_WORDS);
+            }
+            let due = Duration::from_millis(20 * n as u64);
+            tokio::time::sleep(due.saturating_sub(start.elapsed())).await;
+            let chunk: Vec<i16> = {
+                let mut s = a.state.lock().unwrap();
+                let begin = s.out.len();
+                for i in 0..320 {
+                    let x = if s.speaking && !s.paused {
+                        s.said += 1;
+                        babble(s.said, 110.0)
+                    } else {
+                        0.0
+                    };
+                    s.out.push(x);
+                    if let Some(l) = meter.push(x) {
+                        let at = std::time::Instant::now() + Duration::from_micros(62 * i);
+                        s.played.push((at, l));
+                    }
+                }
+                if s.said >= ANSWER {
+                    s.speaking = false;
+                }
+                (begin..begin + 320)
+                    .map(|i| {
+                        let him = i.checked_sub(delay).map_or(0.0, |i| echo * s.out[i]);
+                        let them = others
+                            .iter()
+                            .find(|t| (t.from_ms * 16..(t.from_ms + t.ms) * 16).contains(&i))
+                            .map_or(0.0, |t| 1.6 * babble(i - t.from_ms * 16, 205.0));
+                        let hiss = ((i * 7919) % 211) as f32 / 211.0 * 0.002 - 0.001;
+                        ((him + them + hiss) * 32767.0).clamp(-32768.0, 32767.0) as i16
+                    })
+                    .collect()
+            };
+            if tx.send(chunk).is_err() {
+                return;
+            }
+        }
+    });
+    let events = tokio::spawn(async move {
+        let mut all = vec![];
+        while let Some(e) = erx.recv().await {
+            all.push((start.elapsed(), e));
+        }
+        all
+    });
+    let session = tokio::time::timeout(Duration::from_secs(40), c.run(rx, etx))
+        .await
+        .expect("voice loop hung");
+    feed.await.unwrap();
+    Heard {
+        events: events.await.unwrap(),
+        air,
+        session,
+    }
+}
+
+fn millis(ms: u64) -> Duration {
+    Duration::from_millis(ms)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_addition_over_his_voice_stops_him_and_reaches_the_task() {
+    // With a loudspeaker and with headphones.
+    for echo in [0.4, 0.0] {
+        let stt = Script::same(&["I also want a human riding the horse."; 4]);
+        let got = Arc::new(Mutex::new(vec![]));
+        let g = got.clone();
+        let o = over_the_air(
+            |c| {
+                c.busy_when(|| true).on_request(move |t| {
+                    g.lock().unwrap().push(t.to_string());
+                    true
+                })
+            },
+            agent(1).0,
+            stt,
+            echo,
+            vec![Talk {
+                from_ms: 3_000,
+                ms: 1_800,
+            }],
+            6_500,
+        )
+        .await;
+        let hushed = o.at(&VoiceEvent::Hushed).expect("he goes quiet");
+        assert!(
+            hushed > millis(3_050) && hushed < millis(3_700),
+            "echo {echo}: {hushed:?}"
+        );
+        assert_eq!(
+            *got.lock().unwrap(),
+            ["I also want a human riding the horse."]
+        );
+        assert!(o.has(&VoiceEvent::BargeIn) && !o.has(&VoiceEvent::GoesOn));
+        assert!(!o.complete(), "the rest is not said");
+        assert!(!o.air.state.lock().unwrap().paused);
+        let done = o.at(&VoiceEvent::Handled).unwrap();
+        println!(
+            "echo {echo}: quiet after {:?}, acted on {:?} after the last word",
+            hushed - millis(3_000),
+            done - millis(4_800)
+        );
+        assert!(done < millis(5_600), "{done:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_not_for_him_only_makes_him_wait_a_moment() {
+    let cases: [(Arc<Script>, usize); 3] = [
+        // Said to somebody else.
+        (Script::same(&["the soup is ready"; 4]), 900),
+        // A cough.
+        (
+            Arc::new(Script {
+                speech: false,
+                ..Script::of(&[("", "")])
+            }),
+            300,
+        ),
+        // A television that goes on: he does not wait for its end.
+        (Script::same(&["and the weather was nice"; 8]), 3_400),
+    ];
+    for (n, (stt, ms)) in cases.into_iter().enumerate() {
+        let (ag, provider) = agent(1);
+        let talk = vec![Talk { from_ms: 3_000, ms }];
+        let o = over_the_air(|c| c, ag, stt, 0.4, talk, 12_000).await;
+        let hushed = o.at(&VoiceEvent::Hushed).expect("he goes quiet");
+        let on = o.at(&VoiceEvent::GoesOn).expect("and goes on");
+        println!("case {n}: waited {:?}", on - hushed);
+        if ms > 2_000 {
+            assert!(on < millis(3_000 + ms as u64), "case {n}: {on:?}");
+        } else {
+            assert!(on < millis(3_000 + ms as u64 + 900), "case {n}: {on:?}");
+        }
+        assert!(o.complete(), "case {n}: nothing of his answer is lost");
+        assert!(!o.has(&VoiceEvent::BargeIn) && o.session.is_none());
+        assert!(provider.requests().is_empty());
+        assert!(!format!("{:?}", o.events).contains("soup"), "no trace");
+        let times = o.events.iter().filter(|e| e.1 == VoiceEvent::Hushed);
+        assert!(times.count() <= 3, "case {n}: he does not stutter");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_talks_so_he_never_stops() {
+    let stt = Script::same(&[HIS_WORDS; 4]);
+    let o = over_the_air(|c| c, agent(1).0, stt, 0.7, vec![], 8_500).await;
+    assert!(!o.has(&VoiceEvent::Hushed), "{:?}", o.events);
+    assert!(o.complete());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_over_his_own_voice_never_approves() {
+    let b = Arc::new(ConfirmBroker::new(Duration::from_secs(20)));
+    let b2 = b.clone();
+    let q = std::thread::spawn(move || {
+        b2.confirm(&Action::Type { text: "x".into() }, "this sends the email")
+    });
+    while b.pending().is_none() {
+        tokio::time::sleep(millis(5)).await;
+    }
+    let b3 = b.clone();
+    let talk = vec![Talk {
+        from_ms: 3_000,
+        ms: 1_000,
+    }];
+    let stt = Script::same(&["JV, yes, send it"; 4]);
+    let o = over_the_air(|c| c.with_confirms(b3), agent(1).0, stt, 0.4, talk, 6_000).await;
+    assert!(o.has(&VoiceEvent::Hushed) && o.has(&VoiceEvent::GoesOn));
+    assert!(!o.has(&VoiceEvent::Answered(true)));
+    assert!(b.pending().is_some(), "still waiting");
+    b.resolve(false);
+    assert!(!q.join().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_known_voice_may_say_anything_over_him_and_another_voice_may_not() {
+    for (amp, works) in [(1.0, true), (0.0, false)] {
+        // The stand-in for the voice model only says yes or no here.
+        struct Fixed(f32);
+        impl veilrig_voice::VoiceId for Fixed {
+            fn embed(&self, _: &Pcm) -> Option<Vec<f32>> {
+                Some(vec![self.0, 1.0 - self.0])
+            }
+        }
+        let print = veilrig_voice::VoicePrint::new(&[vec![1.0, 0.0]]).unwrap();
+        // Does not sound like a request at all.
+        let stt = Script::same(&["the rider should wear a hat"; 6]);
+        let talk = vec![Talk {
+            from_ms: 3_000,
+            ms: 1_900,
+        }];
+        let o = over_the_air(
+            |c| {
+                c.with_owner(Arc::new(Fixed(amp)), print)
+                    .on_request(|_| true)
+            },
+            agent(1).0,
+            stt,
+            0.4,
+            talk,
+            6_500,
+        )
+        .await;
+        assert_eq!(o.has(&VoiceEvent::Handled), works, "{:?}", o.events);
+        assert_eq!(o.has(&VoiceEvent::GoesOn), !works);
+    }
+}
+
+#[tokio::test]
+async fn closing_the_microphone_never_leaves_him_silent() {
+    let air = Arc::new(Air::default());
+    let speaker = Arc::new(Speaker::new(air.clone(), 500));
+    let c =
+        VoiceController::new(agent(1).0, Script::same(&[]), cfg()).with_speaker(speaker.clone());
+    speaker.say(HIS_WORDS);
+    tokio::time::sleep(millis(30)).await;
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let (etx, _erx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(async move { c.run(rx, etx).await });
+    tokio::time::sleep(millis(50)).await;
+    assert!(speaker.pause() && speaker.is_paused() && speaker.is_speaking());
+    // A new text waits like the old one.
+    speaker.say("Another thing.");
+    assert!(speaker.is_paused() && air.state.lock().unwrap().paused);
+    task.abort();
+    let _ = task.await;
+    assert!(!speaker.is_paused() && !air.state.lock().unwrap().paused);
+    speaker.pause();
+    speaker.stop();
+    assert!(!speaker.is_speaking() && !speaker.is_paused());
+    assert!(!air.state.lock().unwrap().paused);
+    assert!(!speaker.pause(), "nothing to pause");
 }

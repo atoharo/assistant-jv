@@ -6,6 +6,7 @@
 //! the agent before the speaker has finished.
 
 pub mod controller;
+pub mod echo;
 pub mod local;
 pub mod mic;
 pub mod mic_permission;

@@ -7,6 +7,7 @@ use jv_speak::Voice;
 use std::sync::{Arc, RwLock};
 use veilrig_core::Result;
 use veilrig_core::audio::Tts;
+use veilrig_core::playback::Played;
 
 /// Speaks with the loaded voice; silent until there is one.
 #[derive(Clone, Default)]
@@ -46,6 +47,24 @@ impl Tts for Mouth {
         if let Some(v) = self.get() {
             v.prepare(text);
         }
+    }
+    fn pause(&self) {
+        if let Some(v) = self.get() {
+            v.pause();
+        }
+    }
+    fn resume(&self) {
+        if let Some(v) = self.get() {
+            v.resume();
+        }
+    }
+    fn stop(&self) {
+        if let Some(v) = self.get() {
+            v.stop();
+        }
+    }
+    fn take_played(&self, out: &mut Vec<Played>) -> bool {
+        self.get().is_some_and(|v| v.take_played(out))
     }
 }
 
