@@ -50,23 +50,98 @@ fn file(dir: &Path) -> PathBuf {
     dir.join("settings.json")
 }
 
+/// The settings as they were when they were last saved or read without a problem.
+const PREVIOUS: &str = "settings.previous.json";
+/// A file that could not be read, or not completely, kept for the person.
+const DAMAGED: &str = "settings.damaged.json";
+
 pub fn load(dir: &Path) -> Settings {
-    let Ok(text) = std::fs::read_to_string(file(dir)) else {
-        return Settings::default();
+    let bytes = match std::fs::read(file(dir)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Settings::default(),
+        // The file is there but cannot be opened just now: it is left as it is.
+        Err(_) => return previous(dir),
     };
-    match serde_json::from_str::<Settings>(&text) {
-        Ok(s) => tidy(s),
-        Err(_) => {
-            // Keep the damaged file for the person, and start with fresh settings (which also
-            // means the terms are asked again, never assumed).
-            let _ = std::fs::rename(file(dir), dir.join("settings.damaged.json"));
-            Settings::default()
+    let Some((s, complete)) = read(&bytes) else {
+        let _ = std::fs::rename(file(dir), dir.join(DAMAGED));
+        let s = previous(dir);
+        // Written back at once, or the next start would find no settings at all.
+        if s != Settings::default() {
+            let _ = save(dir, &s);
         }
+        return s;
+    };
+    if !complete {
+        let _ = write_private(dir, DAMAGED, &bytes);
+    } else if std::fs::read(dir.join(PREVIOUS)).ok().as_ref() != Some(&bytes) {
+        let _ = write_private(dir, PREVIOUS, &bytes);
     }
+    s
+}
+
+/// The last good copy, for when the file itself is damaged. The terms are then asked again,
+/// never assumed.
+fn previous(dir: &Path) -> Settings {
+    let s = std::fs::read(dir.join(PREVIOUS)).ok();
+    let mut s = s
+        .and_then(|b| read(&b))
+        .map_or_else(Settings::default, |r| r.0);
+    s.terms_accepted.clear();
+    s
+}
+
+/// Read field by field, so that one value from another version does not cost all the others.
+/// The second part is false when a value could not be read. `None`: not a settings file at all.
+fn read(bytes: &[u8]) -> Option<(Settings, bool)> {
+    use serde_json::Value;
+    let Ok(Value::Object(found)) = serde_json::from_slice(bytes) else {
+        return None;
+    };
+    let mut good = Settings::default();
+    let Ok(Value::Object(mut fields)) = serde_json::to_value(&good) else {
+        return None;
+    };
+    let mut complete = true;
+    for (name, value) in found {
+        // A setting this version does not have.
+        let Some(usual) = fields.get(&name).cloned() else {
+            continue;
+        };
+        fields.insert(name.clone(), value.clone());
+        if let Ok(s) = serde_json::from_value(Value::Object(fields.clone())) {
+            good = s;
+            continue;
+        }
+        complete = false;
+        let instead = match (name.as_str(), value) {
+            // Every entry that can be read still protects something.
+            ("blocked", Value::Array(list)) if list.iter().any(Value::is_string) => {
+                Value::Array(list.into_iter().filter(Value::is_string).collect())
+            }
+            // When in doubt: ask first, wait for the name, and keep the microphone off.
+            ("full_control" | "name_free", _) => false.into(),
+            ("muted", _) => true.into(),
+            _ => usual,
+        };
+        fields.insert(name, instead);
+        good = serde_json::from_value(Value::Object(fields.clone())).ok()?;
+    }
+    Some((tidy(good), complete))
 }
 
 pub fn save(dir: &Path, s: &Settings) -> std::io::Result<()> {
-    write_private(dir, "settings.json", &serde_json::to_vec_pretty(s)?)
+    let bytes = serde_json::to_vec_pretty(s)?;
+    write_private(dir, "settings.json", &bytes)?;
+    // Only a spare: the settings themselves are safe already.
+    let _ = write_private(dir, PREVIOUS, &bytes);
+    Ok(())
+}
+
+/// Delete the settings and every copy of them.
+pub fn forget_settings(dir: &Path) {
+    for f in [PREVIOUS, DAMAGED, "settings.json"] {
+        let _ = std::fs::remove_file(dir.join(f));
+    }
 }
 
 const VOICE: &str = "my-voice.json";
@@ -196,6 +271,97 @@ mod tests {
         std::fs::write(file(&d), "{\"terms_accepted\": \"2026").unwrap();
         assert!(load(&d).terms_accepted.is_empty());
         assert!(d.join("settings.damaged.json").exists());
+    }
+
+    /// Everything set to something else than usual, as version 1.0.6 wrote it.
+    const FROM_1_0_6: &str = r#"{
+        "assistant_name": "Friday", "user_name": "Sam", "terms_accepted": "2026-12-27.2",
+        "setup_done": true, "greet_on_start": false, "start_small": true, "voice_speed": 1.2,
+        "voice_volume": 0.4, "glass": 0.8, "name_free": false, "language": "tl",
+        "model": "some-model", "blocked": ["My Bank", "Diary"], "full_control": true,
+        "check_updates": false, "small_pos": [12.0, 34.5]
+    }"#;
+
+    fn from_1_0_6() -> Settings {
+        Settings {
+            assistant_name: "Friday".into(),
+            user_name: "Sam".into(),
+            terms_accepted: "2026-12-27.2".into(),
+            setup_done: true,
+            greet_on_start: false,
+            start_small: true,
+            voice_speed: 1.2,
+            voice_volume: 0.4,
+            glass: 0.8,
+            name_free: false,
+            language: "tl".into(),
+            model: "some-model".into(),
+            blocked: vec!["My Bank".into(), "Diary".into()],
+            full_control: true,
+            check_updates: false,
+            muted: false,
+            small_pos: Some((12.0, 34.5)),
+        }
+    }
+
+    #[test]
+    fn settings_of_1_0_6_survive_an_update() {
+        let d = dir();
+        std::fs::write(file(&d), FROM_1_0_6).unwrap();
+        assert_eq!(load(&d), from_1_0_6());
+        assert!(d.join(PREVIOUS).exists());
+
+        let odd = FROM_1_0_6.replace("0.8", r#"{"new": "way"}"#).replacen(
+            '{',
+            r#"{"from_the_future": [1], "#,
+            1,
+        );
+        std::fs::write(file(&d), &odd).unwrap();
+        let expected = Settings {
+            glass: 0.5,
+            ..from_1_0_6()
+        };
+        assert_eq!(load(&d), expected);
+        assert_eq!(std::fs::read_to_string(d.join(DAMAGED)).unwrap(), odd);
+    }
+
+    #[test]
+    fn unreadable_safety_settings_become_the_careful_ones() {
+        let (s, complete) = read(
+            br#"{"full_control": "yes", "name_free": 1, "muted": "no", "user_name": "Sam",
+                "blocked": ["My Bank", 7, null, "Diary"]}"#,
+        )
+        .unwrap();
+        assert!(!complete && !s.full_control && !s.name_free && s.muted);
+        assert_eq!(s.blocked, ["My Bank", "Diary"]);
+        assert_eq!(s.user_name, "Sam");
+        for list in ["7", "[7]"] {
+            let s = read(format!(r#"{{"blocked": {list}}}"#).as_bytes())
+                .unwrap()
+                .0;
+            assert_eq!(s.blocked, Settings::default().blocked);
+        }
+    }
+
+    #[test]
+    fn a_damaged_file_is_replaced_by_the_last_good_copy_without_the_terms() {
+        let d = dir();
+        save(&d, &from_1_0_6()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let m = std::fs::metadata(d.join(PREVIOUS)).unwrap();
+            assert_eq!(m.permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::write(file(&d), &FROM_1_0_6[..200]).unwrap();
+        let expected = Settings {
+            terms_accepted: String::new(),
+            ..from_1_0_6()
+        };
+        assert_eq!(load(&d), expected);
+        assert_eq!(load(&d), expected, "also at the start after that");
+        forget_settings(&d);
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
     }
 
     #[test]

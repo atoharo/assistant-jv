@@ -159,8 +159,11 @@ impl Engine {
             me: me.clone(),
             rt,
             dir,
+            live: Mutex::new(Live {
+                muted: settings.muted,
+                ..Default::default()
+            }),
             settings: Mutex::new(settings),
-            live: Mutex::new(Live::default()),
             wake: Mutex::new(None),
             gpt,
             connect,
@@ -584,6 +587,8 @@ impl Engine {
             // Only `AcceptTerms` and `FinishSetup` may change these.
             new.terms_accepted = s.terms_accepted.clone();
             new.setup_done = s.setup_done;
+            // Only `Mute` changes this one.
+            new.muted = s.muted;
             std::mem::replace(&mut *s, new)
         };
         self.write_settings();
@@ -679,7 +684,7 @@ impl Engine {
             me.downloading.store(false, Ordering::SeqCst);
             // First what matters most: the agreement, the settings and the sign-in.
             me.talk.forget();
-            let _ = std::fs::remove_file(me.dir.join("settings.json"));
+            store::forget_settings(&me.dir);
             let _ = store::forget_voice(&me.dir);
             me.gpt.use_another_account().await;
             me.connect.forget_everything().await;
@@ -873,6 +878,8 @@ impl Backend for Engine {
                     l.muted = on;
                     l.hearing = false;
                 });
+                self.settings.lock().unwrap().muted = on;
+                self.write_settings();
                 if on {
                     if self.is_learning() {
                         self.cancel_learning();
@@ -1091,6 +1098,30 @@ mod tests {
         let s = store::load(&d);
         assert_eq!(s.user_name, "Sam");
         assert!(s.terms_accepted.is_empty() && !s.setup_done);
+    }
+
+    #[test]
+    fn an_update_keeps_the_setup_and_the_microphone_off() {
+        let (e, d) = engine();
+        agree(&e);
+        e.settings.lock().unwrap().setup_done = true;
+        e.act(Action::Mute(true));
+        // Saving other settings from an older copy does not turn it on again.
+        e.act(Action::Save(Settings {
+            user_name: "Sam".into(),
+            full_control: true,
+            ..Default::default()
+        }));
+        // The next version has other terms.
+        e.settings.lock().unwrap().terms_accepted = "2020-01-01".into();
+        e.write_settings();
+        drop(e);
+        let e = Engine::open(d.clone()).unwrap();
+        assert!(e.view().muted && !e.agreed());
+        e.act(Action::AcceptTerms);
+        let s = store::load(&d);
+        assert_eq!(s.terms_accepted, TERMS_VERSION);
+        assert!(s.setup_done && s.full_control && s.muted && s.user_name == "Sam");
     }
 
     #[test]

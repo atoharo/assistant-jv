@@ -123,6 +123,8 @@ pub struct Settings {
     pub full_control: bool,
     /// Check GitHub for a new version at start.
     pub check_updates: bool,
+    /// The microphone was turned off by the person, and stays off after a restart or an update.
+    pub muted: bool,
     /// Where the small hologram sits; None = bottom right.
     pub small_pos: Option<(f32, f32)>,
 }
@@ -163,6 +165,7 @@ impl Default for Settings {
             .to_vec(),
             full_control: false,
             check_updates: true,
+            muted: false,
             small_pos: None,
         }
     }
