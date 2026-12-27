@@ -248,6 +248,7 @@ mod tests {
             tools: veilrig_core::tools::action_tools(),
             max_tokens: 0,
             temperature: None,
+            quick: false,
         };
         let b = build_body("m", &req);
         assert_eq!(b["max_tokens"], 4096);

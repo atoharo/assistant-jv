@@ -7,10 +7,14 @@ use std::time::{Duration, Instant};
 /// Older requests are not part of the conversation any more.
 const KEPT_FOR: Duration = Duration::from_secs(20 * 60);
 const KEPT: usize = 8;
+/// How long a question may still be about what was on the screen for the request before.
+const SAME_SUBJECT: Duration = Duration::from_secs(120);
 
 struct Turn {
     at: Instant,
     text: String,
+    /// The screen was looked at for it.
+    looked: bool,
 }
 
 /// The conversation so far. Cloning gives the same conversation.
@@ -27,7 +31,7 @@ fn cut(s: &str, n: usize) -> String {
 }
 
 impl Talk {
-    pub(crate) fn add(&self, asked: &str, did: &[String], end: &str) {
+    pub(crate) fn add(&self, asked: &str, did: &[String], end: &str, looked: bool) {
         let mut text = format!("- They asked: {}", cut(asked, 400));
         for d in did.iter().take(8) {
             text.push_str(&format!("\n  {}", cut(d, 200)));
@@ -37,6 +41,7 @@ impl Talk {
         t.push_back(Turn {
             at: Instant::now(),
             text,
+            looked,
         });
         while t.len() > KEPT {
             t.pop_front();
@@ -45,6 +50,14 @@ impl Talk {
 
     pub fn forget(&self) {
         self.0.lock().unwrap().clear();
+    }
+
+    /// The last thing they talked about was on the screen, and not long ago: a question that comes
+    /// now may be about it, whatever its words are.
+    pub(crate) fn about_the_screen(&self) -> bool {
+        let t = self.0.lock().unwrap();
+        t.back()
+            .is_some_and(|t| t.looked && t.at.elapsed() < SAME_SUBJECT)
     }
 
     /// For the model, oldest first; `None` when nothing was said lately.
@@ -71,12 +84,20 @@ mod tests {
         let t = Talk::default();
         assert!(t.told().is_none());
         for i in 0..12 {
-            t.add(&format!("request {i}"), &["open Chrome".into()], "Done.");
+            t.add(
+                &format!("request {i}"),
+                &["open Chrome".into()],
+                "Done.",
+                i == 11,
+            );
         }
         let s = t.told().unwrap();
         assert!(!s.contains("request 3\n") && s.contains("request 4\n"));
         assert!(s.find("request 10").unwrap() < s.find("request 11").unwrap());
         assert!(s.contains("open Chrome") && s.ends_with("The request now:"));
+        assert!(t.about_the_screen());
+        t.add("why is the sky blue", &[], "Because.", false);
+        assert!(!t.about_the_screen());
         t.forget();
         assert!(t.told().is_none());
     }

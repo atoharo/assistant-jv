@@ -237,8 +237,12 @@ pub struct AgentConfig {
     pub grid: bool,
     /// Grid spacing in screenshot pixels.
     pub grid_step: u32,
-    /// How many of the newest screenshots stay in the conversation.
+    /// How many of the newest screenshots stay in the conversation. A zoomed-in part that was
+    /// looked at since the newest one stays as well.
     pub keep_images: usize,
+    /// Begin without a screenshot when the request is plainly a question or small talk. The model
+    /// can still ask for one.
+    pub picture_when_needed: bool,
     /// Longest wait for the screen to stop changing after an action (0 = fixed pause only).
     pub settle_max_ms: u64,
     /// How long a question ("Allow?") waits for an answer before it counts as no, in seconds.
@@ -279,6 +283,7 @@ impl Default for AgentConfig {
             grid: true,
             grid_step: 100,
             keep_images: 2,
+            picture_when_needed: false,
             settle_max_ms: 1500,
             confirm_timeout_s: 60,
             instant_commands: true,
@@ -762,7 +767,7 @@ mod tests {
     fn loop_defaults() {
         let a = AgentConfig::default();
         assert!(a.grid);
-        assert!(a.instant_commands);
+        assert!(a.instant_commands && !a.picture_when_needed);
         assert_eq!(
             (a.grid_step, a.keep_images, a.settle_max_ms),
             (100, 2, 1500)

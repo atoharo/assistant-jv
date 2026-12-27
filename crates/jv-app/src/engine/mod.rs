@@ -1307,6 +1307,7 @@ mod tests {
             e.act(Action::Answer(allow));
             let v = wait("done", &|v| v.line == "Done." && !v.running);
             assert_eq!(v.sub, "All done, the report is noted.");
+            assert!(v.pace.starts_with("Last answer: first word after"));
             assert_eq!(v.memories.len(), usize::from(allow));
             assert!(v.problem.is_none());
             assert!(v.activity.iter().any(|a| a.1 == "Scroll"));

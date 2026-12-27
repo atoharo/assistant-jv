@@ -50,6 +50,14 @@ Version 2026-12-27.2.
 - Why: to notice the app's name, and to let you answer without repeating it.
 - How long: dropped right away when it is not taken for a request.
 
+### The connection to OpenAI
+
+- When somebody near the microphone starts to talk, or you ask for something, the app opens its connection to
+  OpenAI, so that an answer comes sooner.
+- Who receives it: OpenAI sees your internet address and the time. No sound, words or pictures are sent for this.
+  If your sign-in is about to run out, it is renewed at the same moment.
+- When: only while you are signed in, and at most every half minute.
+
 ### Your requests and the conversation about them
 
 - Where: in working memory. A short note of what was done goes to the activity list.
@@ -64,6 +72,8 @@ Version 2026-12-27.2.
 
 - Where: in working memory while a task runs. Not saved.
 - Who receives it: OpenAI. Everything visible on the screen can be in the picture.
+- When: with your request, unless it is plainly a question or small talk, and after each step. ChatGPT can also ask
+  for a picture when it needs one.
 - Why: to see where to click and what to read.
 - How long: here, while the task runs. For the copy at OpenAI, see "OpenAI" below.
 

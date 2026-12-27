@@ -1187,6 +1187,7 @@ impl Decider for ModelDecider {
             tools: vec![answer_tool()],
             max_tokens: 32,
             temperature: Some(0.0),
+            quick: false,
         };
         match tokio::time::timeout(self.timeout, self.model.complete(req)).await {
             Ok(Ok(resp)) => Self::parse(&resp).unwrap_or_else(|| self.fallback.judge(text)),

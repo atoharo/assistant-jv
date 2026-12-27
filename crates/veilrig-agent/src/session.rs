@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
 use veilrig_core::event::{Event, SessionState};
@@ -21,11 +22,25 @@ pub struct SessionResult {
     pub error: Option<String>,
 }
 
+/// How long an answer took. Only times, never what was said.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Pace {
+    /// From the request until the first word or step of the model.
+    pub first: Option<Duration>,
+    /// The part of `first` that was spent waiting for the model.
+    pub model: Duration,
+    /// The first thing was a step, not a word.
+    pub step_first: bool,
+    /// Until everything was finished.
+    pub total: Duration,
+}
+
 pub(crate) struct Shared {
     pub log: Mutex<Vec<Event>>,
     pub tx: broadcast::Sender<Event>,
     pub state_tx: watch::Sender<SessionState>,
     pub result: Mutex<Option<SessionResult>>,
+    pub pace: Mutex<Pace>,
 }
 
 impl Shared {
@@ -68,6 +83,7 @@ impl Session {
             tx,
             state_tx,
             result: Mutex::new(None),
+            pace: Default::default(),
         });
         (
             Self {
@@ -126,6 +142,11 @@ impl Session {
     /// The flag that aborts in-flight actions (wire this to hardware kill switches).
     pub fn stop_flag(&self) -> Arc<AtomicBool> {
         self.stop.clone()
+    }
+
+    /// How long the answer took; complete once the session has ended.
+    pub fn pace(&self) -> Pace {
+        *self.shared.pace.lock().unwrap()
     }
 
     /// The final result, once the session has ended.

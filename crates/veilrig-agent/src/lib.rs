@@ -5,18 +5,21 @@
 //! "act while thinking" behaviour. It can be steered, paused,
 //! or stopped at any point, including in the middle of a mouse movement.
 
+mod ask;
 mod coords;
 mod history;
 mod memory;
 mod sampler;
 mod session;
 
+pub use ask::needs_screen;
 pub use coords::Scale;
-pub use history::{StuckGuard, prune_images, push_user};
+pub use history::{StuckGuard, prune_images, prune_screens, push_user};
 pub use memory::Talk;
 pub use sampler::{Sample, Sampler};
-pub use session::{Session, SessionResult};
+pub use session::{Pace, Session, SessionResult};
 
+use ask::{leaves_work, one_step};
 use futures::StreamExt;
 use session::{Control, Shared};
 use std::sync::Arc;
@@ -110,9 +113,11 @@ impl Agent {
         }
     }
 
-    /// The user is speaking (or about to ask for something): wake the screen sampler, if it is
-    /// enabled, so a recent frame is ready. Cheap and safe to call often.
+    /// The user is speaking (or about to ask for something): open the connection to the model, and
+    /// wake the screen sampler, if it is enabled, so a recent frame is ready. Cheap and safe to call
+    /// often. Nothing about the user is sent.
     pub fn note_activity(&self) {
+        warm_up(&self.provider);
         let Some(s) = &self.sampler else { return };
         // Watch the area a session started now would look at.
         if let Ok(mons) = self.platform.monitors()
@@ -246,9 +251,21 @@ impl Agent {
             transport_ms: None,
             stream_ready: None,
             task,
+            asked: std::time::Instant::now(),
+            chat: false,
+            seen: false,
         };
         tokio::spawn(runner.run());
         session
+    }
+}
+
+/// Let the provider open its connection (see [`ModelProvider::warm`]). Needs a Tokio runtime and
+/// does nothing without one.
+fn warm_up(provider: &Arc<dyn ModelProvider>) {
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        let p = provider.clone();
+        rt.spawn(async move { p.warm().await });
     }
 }
 
@@ -314,6 +331,23 @@ struct Runner {
     transport_ms: Option<u64>,
     stream_ready: Option<std::time::Instant>,
     task: String,
+    /// When the request came, or what was added to it last.
+    asked: std::time::Instant,
+    /// So far this is only talk: nothing on the screen matters for it.
+    chat: bool,
+    /// The model has been shown the screen in this session.
+    seen: bool,
+}
+
+/// The screen as the model is shown it.
+struct Look {
+    image: EncodedImage,
+    /// It differs from the look before.
+    changed: bool,
+    /// Size of the area in real pixels.
+    real: (u32, u32),
+    /// The numbered controls that go with it.
+    controls: Option<ContentBlock>,
 }
 
 fn tool_result(id: &str, content: Vec<ContentBlock>, is_error: bool) -> ContentBlock {
@@ -357,7 +391,7 @@ impl Runner {
                 (_, Some(s), _) => format!("not finished: {s}"),
                 _ => "not finished".into(),
             };
-            t.add(&self.task, &self.did, &end);
+            t.add(&self.task, &self.did, &end, self.seen);
         }
         let _ = self.executor.overlay().clear();
         // The answer stays in the top bar for a few seconds, after the clear that removed the
@@ -372,6 +406,7 @@ impl Runner {
                 .draw(OverlayItem::Reply { text: text.clone() });
         }
         self.flush_rows(None, None);
+        self.shared.pace.lock().unwrap().total = self.asked.elapsed();
         *self.shared.result.lock().unwrap() = Some(SessionResult {
             state,
             summary,
@@ -407,6 +442,8 @@ impl Runner {
                 if let Some(x) = &self.extra {
                     x.person_said(&m);
                 }
+                self.asked = std::time::Instant::now();
+                self.shared.pace.lock().unwrap().first = None;
                 self.did.push(format!("they added: {}", tail(&m, 200)));
                 self.pending.push(m);
                 // Saying something new to a paused task means: go on, with this.
@@ -530,6 +567,7 @@ impl Runner {
             self.last_frame = Some(shown);
         }
         if whole_view {
+            self.seen = true;
             self.last_observe_ms = Some(observe_started.elapsed().as_millis() as u64);
         }
         if self.emit_frames {
@@ -608,6 +646,23 @@ impl Runner {
         localize_outcome(action, o, &self.scale, &self.monitors, self.view)
     }
 
+    /// The first word or step of the model since the person last said something.
+    fn first_sign(&self, request_sent: std::time::Instant, step: bool) {
+        let mut p = self.shared.pace.lock().unwrap();
+        if p.first.is_none() {
+            p.first = Some(self.asked.elapsed());
+            p.model = request_sent.elapsed();
+            p.step_first = step;
+        }
+    }
+
+    /// Wait until the area we look at has stopped changing.
+    async fn settle(&self) {
+        let (ex, max) = (self.executor.clone(), self.cfg.agent.settle_max_ms);
+        let view = Some(self.view).filter(|v| v.width > 0);
+        let _ = tokio::task::spawn_blocking(move || ex.settle_in(view, max)).await;
+    }
+
     /// Sleep for `ms` (max 10 s). `Ok(true)` if a user message cut it short, `Err(reason)` on stop.
     async fn interruptible_wait(&mut self, ms: u64) -> std::result::Result<bool, String> {
         let sleep = tokio::time::sleep(std::time::Duration::from_millis(ms.min(10_000)));
@@ -668,6 +723,15 @@ impl Runner {
             return self.run_extra(extra, id, name, input).await;
         }
         let inference_ms = self.stream_ready.map(|t| t.elapsed().as_millis() as u64);
+        if !self.seen && needs_eyes(&name) {
+            return ToolEnd::Result(tool_result(
+                &id,
+                vec![ContentBlock::text(
+                    "not done: you have not seen the screen yet. Call screenshot first.",
+                )],
+                true,
+            ));
+        }
         let action = match parse_tool_call(&name, &input) {
             Ok(a) => a,
             Err(e) => {
@@ -682,6 +746,11 @@ impl Runner {
             let block = tool_result(&id, vec![ContentBlock::text("done")], false);
             return ToolEnd::Done(summary.clone(), block);
         }
+        // A part of a picture that was never shown means the whole.
+        let action = match action {
+            Action::Screenshot { .. } if !self.seen => Action::Screenshot { region: None },
+            a => a,
+        };
         let real_action = self.scale.to_real(&action);
         self.action_index += 1;
         let index = self.action_index;
@@ -771,13 +840,18 @@ impl Runner {
                 Action::Screenshot { region } => region.unwrap_or_default(),
                 _ => Rect::default(),
             });
-            match self.observe(region).await {
-                Ok((img, _, real)) => {
+            // Only whole-view shots have the coordinates the list of controls is written in.
+            let shot = match region {
+                None => self.look(true).await.map(|l| (l.image, l.real, l.controls)),
+                Some(_) => self
+                    .observe(region)
+                    .await
+                    .map(|(i, _, real)| (i, real, None)),
+            };
+            match shot {
+                Ok((img, real, controls)) => {
                     let mut msg = format!("{}x{} screenshot", real.0, real.1);
-                    // Only whole-view shots have the coordinates the list is written in.
-                    if region.is_none()
-                        && let Some(ContentBlock::Text { text }) = self.controls_note().await
-                    {
+                    if let Some(ContentBlock::Text { text }) = controls {
                         msg.push('\n');
                         msg.push_str(&text);
                     }
@@ -974,26 +1048,45 @@ impl Runner {
         }
     }
 
-    /// The numbered controls of the focused app, as text for the model (after a screenshot was
-    /// taken, so the coordinates match it). `None` if there is nothing to say.
-    async fn controls_note(&mut self) -> Option<ContentBlock> {
-        if !self.a11y_on {
-            return None;
-        }
+    /// Look at the whole view: the picture, and at the same time the numbered controls of the
+    /// focused app. When nothing changed the old list stays valid and there is no new one, unless
+    /// `always`.
+    async fn look(&mut self, always: bool) -> Result<Look> {
         let limit = self.cfg.agent.a11y_max_controls;
-        let nodes = match self.blocking(move |ex| ex.a11y_refresh(limit)).await {
-            Ok(n) => n,
-            Err(e) => {
-                tracing::debug!("controls unavailable: {e}");
-                return None;
-            }
+        let reading = self.a11y_on.then(|| {
+            let ex = self.executor.clone();
+            tokio::task::spawn_blocking(move || ex.a11y_read(limit))
+        });
+        let (image, changed, real) = self.observe(None).await?;
+        let controls = match reading {
+            Some(r) if changed || always => match r.await {
+                Ok(Ok(nodes)) => self.controls_note(&nodes),
+                Ok(Err(e)) => {
+                    tracing::debug!("controls unavailable: {e}");
+                    None
+                }
+                Err(_) => None,
+            },
+            _ => None,
         };
+        Ok(Look {
+            image,
+            changed,
+            real,
+            controls,
+        })
+    }
+
+    /// The numbered controls as text for the model, in the coordinates of the latest screenshot.
+    /// From now on the numbers mean these. `None` if there is nothing to say.
+    fn controls_note(&self, nodes: &[veilrig_core::a11y::A11yNode]) -> Option<ContentBlock> {
+        self.executor.keep_controls(nodes);
         if nodes.is_empty() {
             return None;
         }
         let scale = self.scale;
         Some(ContentBlock::text(veilrig_core::a11y::describe_nodes(
-            &nodes,
+            nodes,
             |r| scale.rect_to_shown(r),
         )))
     }
@@ -1065,10 +1158,26 @@ impl Runner {
         if let Some(r) = self.try_instant().await {
             return r;
         }
-        self.update_view(true).await;
-        self.sample_ok = true;
-        let (img, _, real) = self.observe(None).await?;
-        self.sample_ok = false;
+        self.chat = self.cfg.agent.picture_when_needed
+            && self.executor.mode() == InputMode::Drive
+            && !needs_screen(&self.task)
+            && !self.talk.as_ref().is_some_and(Talk::about_the_screen);
+        self.a11y_on = self.cfg.agent.a11y
+            && self
+                .blocking(|ex| Ok(ex.platform().a11y_available()))
+                .await
+                .unwrap_or(false);
+        let looked = if self.chat {
+            None
+        } else {
+            // The connection opens while the picture is taken.
+            warm_up(&self.provider);
+            self.update_view(true).await;
+            self.sample_ok = true;
+            let l = self.look(true).await?;
+            self.sample_ok = false;
+            Some(l)
+        };
         let mut note = self.monitor_note();
         if self
             .sampler
@@ -1083,24 +1192,24 @@ impl Runner {
                 self.cfg.agent.grid_step
             ));
         }
-        self.a11y_on = self.cfg.agent.a11y
-            && self
-                .blocking(|ex| Ok(ex.platform().a11y_available()))
-                .await
-                .unwrap_or(false);
         let mut first = vec![];
         if let Some(before) = self.talk.as_ref().and_then(Talk::told) {
             first.push(ContentBlock::text(before));
         }
-        first.extend([
-            ContentBlock::text(self.task.clone()),
-            ContentBlock::text(format!(
-                "The view is {}x{} pixels; the screenshot is {}x{}. Coordinates refer to the screenshot.{note}",
-                real.0, real.1, img.width, img.height
-            )),
-            ContentBlock::Image { image: img },
-        ]);
-        first.extend(self.controls_note().await);
+        first.push(ContentBlock::text(self.task.clone()));
+        match looked {
+            Some(l) => {
+                first.extend([
+                    ContentBlock::text(format!(
+                        "The view is {}x{} pixels; the screenshot is {}x{}. Coordinates refer to the screenshot.{note}",
+                        l.real.0, l.real.1, l.image.width, l.image.height
+                    )),
+                    ContentBlock::Image { image: l.image },
+                ]);
+                first.extend(l.controls);
+            }
+            None => first.push(ContentBlock::text(NO_PICTURE)),
+        }
         let mut history: Vec<Message> = vec![Message {
             role: veilrig_core::model::Role::User,
             content: first,
@@ -1187,6 +1296,9 @@ impl Runner {
         let mut answer = String::new();
         let mut asked_if_done = false;
         let mut looked_before_done = false;
+        // One plain deed, and the last turn showed that it worked.
+        let mut single = one_step(&self.task);
+        let mut worked = false;
 
         for _turn in 0..self.max_steps {
             if let Some(r) = self.wait_while_paused().await {
@@ -1197,6 +1309,9 @@ impl Runner {
             }
             if !self.pending.is_empty() {
                 let texts = std::mem::take(&mut self.pending);
+                single = false;
+                asked_if_done = false;
+                let look = self.chat && texts.iter().any(|t| needs_screen(t));
                 push_user(
                     &mut history,
                     texts
@@ -1204,8 +1319,22 @@ impl Runner {
                         .map(|t| ContentBlock::text(format!("User update: {t}")))
                         .collect(),
                 );
+                if look {
+                    // It was only talk until now.
+                    self.chat = false;
+                    if !self.seen {
+                        self.update_view(true).await;
+                        let l = self.look(true).await?;
+                        push_user(&mut history, screen_blocks(l));
+                    }
+                }
             }
-            prune_images(&mut history, self.cfg.agent.keep_images.max(1));
+            let shown = self.last_frame.as_ref().map(|f| (f.width, f.height));
+            prune_screens(
+                &mut history,
+                self.cfg.agent.keep_images.max(1),
+                shown.unwrap_or_default(),
+            );
             self.status("Thinking…");
 
             let req = ModelRequest {
@@ -1214,6 +1343,7 @@ impl Runner {
                 tools: tools.clone(),
                 max_tokens: 2048,
                 temperature: None,
+                quick: self.chat,
             };
             let provider = self.provider.clone();
             self.turn += 1;
@@ -1294,6 +1424,7 @@ impl Runner {
                     Ev::Chunk(Some(Err(e))) => return Err(e),
                     Ev::Chunk(Some(Ok(chunk))) => match chunk {
                         ModelChunk::TextDelta(t) => {
+                            self.first_sign(request_sent, false);
                             text.push_str(&t);
                             if last_bar.elapsed() > std::time::Duration::from_millis(250) {
                                 last_bar = std::time::Instant::now();
@@ -1306,6 +1437,8 @@ impl Runner {
                             break;
                         }
                         ModelChunk::ToolCall { id, name, input } => {
+                            self.first_sign(request_sent, true);
+                            self.chat &= name == "done" || self.extra_names.contains(&name);
                             uses.push(ContentBlock::ToolUse {
                                 id: id.clone(),
                                 name: name.clone(),
@@ -1355,7 +1488,11 @@ impl Runner {
             }
             drop(stream);
 
-            if careful && !text.trim().is_empty() {
+            // Words that come with a step only say that it is being done.
+            let only_said = uses
+                .iter()
+                .all(|u| matches!(u, ContentBlock::ToolUse { name, .. } if name == "done"));
+            if careful && !text.trim().is_empty() && (only_said || answer.is_empty()) {
                 answer = text.trim().to_string();
             }
             if let Some(summary) = finished {
@@ -1376,9 +1513,7 @@ impl Runner {
                     return Ok(Outcome::Finished(summary));
                 }
                 looked_before_done = true;
-                let ex = self.executor.clone();
-                let max = self.cfg.agent.settle_max_ms;
-                let _ = tokio::task::spawn_blocking(move || ex.settle_adaptive(max)).await;
+                self.settle().await;
                 let before = self.last_frame.clone();
                 let (_, changed, _) = self.observe(None).await?;
                 if changed {
@@ -1411,7 +1546,8 @@ impl Runner {
                     push_user(&mut history, vec![ContentBlock::text("Continue.")]);
                     continue;
                 }
-                if careful && !asked_if_done && !summary.is_empty() {
+                let clear = (self.chat || (single && worked)) && !leaves_work(summary);
+                if careful && !asked_if_done && !summary.is_empty() && !clear {
                     asked_if_done = true;
                     push_user(
                         &mut history,
@@ -1458,16 +1594,19 @@ impl Runner {
                 matches!(u, ContentBlock::ToolUse { name, .. } if self.extra_names.contains(name))
             });
             if had_calls && !fresh_screenshot && !only_extra {
-                let ex = self.executor.clone();
-                let max = self.cfg.agent.settle_max_ms;
                 let settle_started = std::time::Instant::now();
-                let _ = tokio::task::spawn_blocking(move || ex.settle_adaptive(max)).await;
+                self.settle().await;
                 let app_response_ms = settle_started.elapsed().as_millis() as u64;
                 if self.executor.stop_flag().load(Ordering::SeqCst) {
                     return Ok(Outcome::Stopped("stopped".into()));
                 }
                 let feedback_started = std::time::Instant::now();
-                let (img, changed, _) = self.observe(None).await?;
+                let look = self.look(false).await?;
+                let changed = look.changed;
+                worked = changed
+                    && !user_blocks
+                        .iter()
+                        .any(|r| matches!(r, ContentBlock::ToolResult { is_error: true, .. }));
                 let key = uses.iter().rev().find_map(|u| match u {
                     ContentBlock::ToolUse { name, input, .. }
                         if matches!(
@@ -1481,12 +1620,7 @@ impl Runner {
                 });
                 let nudge = stuck.record(key, changed);
                 if changed {
-                    user_blocks.push(ContentBlock::text(format!(
-                        "Current screen ({}x{}):",
-                        img.width, img.height
-                    )));
-                    user_blocks.push(ContentBlock::Image { image: img });
-                    user_blocks.extend(self.controls_note().await);
+                    user_blocks.extend(screen_blocks(look));
                 } else {
                     user_blocks.push(ContentBlock::text("(the screen has not changed)"));
                 }
@@ -1507,6 +1641,29 @@ impl Runner {
             self.max_steps
         )))
     }
+}
+
+/// Told instead of a picture when the request does not seem to need one.
+const NO_PICTURE: &str = "(From the app: this sounds like a question that needs no look at the screen, so there is no screenshot. Just answer it. If it is about something on the screen after all, or something has to be done there, call screenshot first.)";
+
+fn screen_blocks(l: Look) -> Vec<ContentBlock> {
+    let mut out = vec![
+        ContentBlock::text(format!(
+            "Current screen ({}x{}):",
+            l.image.width, l.image.height
+        )),
+        ContentBlock::Image { image: l.image },
+    ];
+    out.extend(l.controls);
+    out
+}
+
+/// Tools that act on what is on the screen, so they must not be used blind.
+fn needs_eyes(tool: &str) -> bool {
+    matches!(
+        tool,
+        "click" | "mouse_move" | "drag" | "scroll" | "type" | "key" | "press_control" | "set_text"
+    )
 }
 
 /// Tools whose effect can be seen on the screen.
@@ -1758,5 +1915,221 @@ mod pause_tests {
         let a = Agent::new(Arc::new(MockPlatform::new(200, 100)), p, careful());
         let s = a.start("what is the capital of France?", StartOptions::default());
         assert_eq!(s.wait().await.summary.as_deref(), Some("It is Paris."));
+    }
+
+    /// What the app switches on.
+    fn quick() -> Config {
+        let mut c = careful();
+        c.agent.picture_when_needed = true;
+        c.agent.keep_images = 1;
+        c
+    }
+
+    fn pictures(m: &[Message]) -> usize {
+        format!("{m:?}").matches("EncodedImage").count()
+    }
+
+    fn done(s: &str) -> Turn {
+        turn("", &[("done", serde_json::json!({"summary": s}))])
+    }
+
+    fn key(text: &str) -> Turn {
+        turn(text, &[("key", serde_json::json!({"keys": "a"}))])
+    }
+
+    /// A screen that looks different after every request to the model.
+    fn lively(p: &Arc<MockProvider>) -> Arc<MockPlatform> {
+        let m = Arc::new(MockPlatform::new(200, 100));
+        let p = p.clone();
+        m.set_frame_generator(move |_| {
+            let v = 40 * p.requests().len().min(6) as u8;
+            Frame::solid(200, 100, [v, v, v, 255])
+        });
+        m
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_is_answered_in_one_turn_and_without_a_picture() {
+        let ask = "What is the capital of France?";
+        let p = Arc::new(MockProvider::new(vec![turn("It is Paris.", &[])]));
+        let m = Arc::new(MockPlatform::new(200, 100));
+        let s = Agent::new(m.clone(), p.clone(), quick()).start(ask, StartOptions::default());
+        assert_eq!(s.wait().await.summary.as_deref(), Some("It is Paris."));
+        let r = p.requests();
+        assert_eq!(
+            (r.len(), pictures(&r[0].messages), m.capture_count()),
+            (1, 0, 0)
+        );
+        assert!(r[0].quick && format!("{:?}", r[0].messages).contains("no screenshot"));
+        assert!(s.pace().first.is_some_and(|f| f <= s.pace().total));
+
+        // With the switch off it is as before.
+        let p = Arc::new(MockProvider::new(vec![turn("It is Paris.", &[]), done("")]));
+        let s = Agent::new(m, p.clone(), careful()).start(ask, StartOptions::default());
+        s.wait().await;
+        let r = p.requests();
+        assert_eq!((r.len(), pictures(&r[0].messages)), (2, 1));
+        assert!(!r[0].quick);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nothing_is_clicked_or_typed_before_the_screen_was_seen() {
+        use serde_json::json;
+        let p = Arc::new(MockProvider::new(vec![
+            turn(
+                "",
+                &[
+                    ("click", json!({"x": 5, "y": 5})),
+                    ("type", json!({"text": "b"})),
+                    ("key", json!({"keys": "Return"})),
+                    ("press_control", json!({"n": 1})),
+                    (
+                        "screenshot",
+                        json!({"region": {"x": 1, "y": 1, "width": 9, "height": 9}}),
+                    ),
+                    ("key", json!({"keys": "a"})),
+                ],
+            ),
+            done("ok"),
+        ]));
+        let m = Arc::new(MockPlatform::new(200, 100));
+        let a = Agent::new(m.clone(), p.clone(), quick());
+        a.start("who is the king of Spain", StartOptions::default())
+            .wait()
+            .await;
+        use veilrig_core::mock::Call;
+        let calls = m.calls();
+        assert!(calls.iter().all(|c| match c {
+            Call::Key(k, _) => k == "a",
+            _ => false,
+        }));
+        assert!(!calls.is_empty());
+        let second = &p.requests()[1];
+        let told = format!("{:?}", second.messages);
+        assert_eq!(told.matches("have not seen").count(), 4);
+        assert!(told.contains("200x100 screenshot"));
+        assert!(!second.quick, "it is work now");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_task_added_to_a_question_brings_the_picture() {
+        struct Waits(MockProvider);
+        #[async_trait::async_trait]
+        impl ModelProvider for Waits {
+            fn name(&self) -> &str {
+                "waits"
+            }
+            fn model(&self) -> &str {
+                "waits"
+            }
+            async fn stream(&self, r: ModelRequest) -> Result<veilrig_core::model::ChunkStream> {
+                if !format!("{:?}", r.messages).contains("User update") {
+                    std::future::pending::<()>().await;
+                }
+                self.0.stream(r).await
+            }
+        }
+        let p = Arc::new(Waits(MockProvider::new(vec![done("ok")])));
+        let a = Agent::new(Arc::new(MockPlatform::new(200, 100)), p.clone(), quick());
+        let s = a.start("why is the sky blue", StartOptions::default());
+        s.send_message("and open the calculator");
+        s.wait().await;
+        let r = p.0.requests();
+        assert_eq!(pictures(&r[0].messages), 1);
+        assert!(!r[0].quick);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_right_after_a_task_may_be_about_the_screen() {
+        let p = Arc::new(MockProvider::new(vec![done("ok"), done("ok"), done("ok")]));
+        let a = Agent::new(Arc::new(MockPlatform::new(200, 100)), p.clone(), quick())
+            .with_talk(Talk::default());
+        for t in [
+            "who is Ada Lovelace",
+            "read the page",
+            "who is Ada Lovelace",
+        ] {
+            a.start(t, StartOptions::default()).wait().await;
+        }
+        let seen: Vec<_> = p.requests().iter().map(|r| pictures(&r.messages)).collect();
+        assert_eq!(seen, [0, 1, 1]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_single_deed_that_was_seen_to_work_is_not_asked_about() {
+        // (request, what is said after the step, the screen changes, requests to the model)
+        for (task, says, changes, sent) in [
+            ("press the blue button", "It is pressed.", true, 2),
+            ("press the blue button", "It is pressed.", false, 3),
+            (
+                "press the blue button",
+                "I will press the other one too.",
+                true,
+                3,
+            ),
+            ("press the blue button and save", "It is pressed.", true, 3),
+        ] {
+            let p = Arc::new(MockProvider::new(vec![
+                key("Right away."),
+                turn(says, &[]),
+                done(""),
+            ]));
+            let m = if changes {
+                lively(&p)
+            } else {
+                Arc::new(MockPlatform::new(200, 100))
+            };
+            let s = Agent::new(m, p.clone(), quick()).start(task, StartOptions::default());
+            assert_eq!(s.wait().await.summary.as_deref(), Some(says), "{task}");
+            assert_eq!(p.requests().len(), sent, "{task}: {says}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_picture_is_sent_once_and_the_beginning_stays_the_same() {
+        let p = Arc::new(MockProvider::new(vec![
+            key(""),
+            key(""),
+            key(""),
+            done("ok"),
+        ]));
+        Agent::new(lively(&p), p.clone(), quick())
+            .start("fill in the form", StartOptions::default())
+            .wait()
+            .await;
+        let r = p.requests();
+        assert_eq!(r.len(), 4);
+        for (a, b) in r.iter().zip(&r[1..]) {
+            assert_eq!(pictures(&b.messages), 1);
+            assert_eq!((&a.system, &a.tools), (&b.system, &b.tools));
+            // All but the last message of the request before, whose picture is gone now.
+            let same = a.messages.len() - 1;
+            assert_eq!(a.messages[..same], b.messages[..same]);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn talking_lets_the_provider_open_its_connection() {
+        struct Warm(std::sync::atomic::AtomicUsize);
+        #[async_trait::async_trait]
+        impl ModelProvider for Warm {
+            fn name(&self) -> &str {
+                "warm"
+            }
+            fn model(&self) -> &str {
+                "warm"
+            }
+            async fn stream(&self, _: ModelRequest) -> Result<veilrig_core::model::ChunkStream> {
+                panic!("nothing was asked");
+            }
+            async fn warm(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let p = Arc::new(Warm(Default::default()));
+        let m = Arc::new(MockPlatform::new(10, 10));
+        Agent::new(m.clone(), p.clone(), quick()).note_activity();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!((p.0.load(Ordering::SeqCst), m.capture_count()), (1, 0));
     }
 }

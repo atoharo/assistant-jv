@@ -358,11 +358,22 @@ impl Executor {
     }
 
     /// Read the focused app's controls and remember them as the current numbered list.
+    pub fn a11y_refresh(&self, limit: usize) -> Result<Vec<A11yNode>> {
+        let nodes = self.a11y_read(limit)?;
+        self.keep_controls(&nodes);
+        Ok(nodes)
+    }
+
+    /// Make `nodes` the current numbered list: call it when the model is shown them.
+    pub fn keep_controls(&self, nodes: &[A11yNode]) {
+        *self.controls.lock().unwrap() = nodes.to_vec();
+    }
+
+    /// Read the focused app's controls without changing the current numbered list.
     /// Nothing is read while a blocked window is active, and controls under blacked-out areas
     /// or blocked windows are left out. Returns an empty list if the platform has none.
-    pub fn a11y_refresh(&self, limit: usize) -> Result<Vec<A11yNode>> {
+    pub fn a11y_read(&self, limit: usize) -> Result<Vec<A11yNode>> {
         if !self.platform.a11y_available() {
-            self.controls.lock().unwrap().clear();
             return Ok(vec![]);
         }
         let hidden_windows = self.scene().and_then(|scene| {
@@ -370,7 +381,6 @@ impl Executor {
             self.blocked_rects()
         });
         let Ok(hidden_windows) = hidden_windows else {
-            self.controls.lock().unwrap().clear();
             return Ok(vec![]);
         };
         let raw = self
@@ -378,9 +388,7 @@ impl Executor {
             .a11y_snapshot(limit.saturating_mul(2).max(limit))?;
         let mut hidden: Vec<Rect> = self.policy.config().blackout_regions.clone();
         hidden.extend(hidden_windows);
-        let nodes = usable_nodes(raw, &hidden, limit);
-        *self.controls.lock().unwrap() = nodes.clone();
-        Ok(nodes)
+        Ok(usable_nodes(raw, &hidden, limit))
     }
 
     /// The control with 1-based number `n` in the latest list.
@@ -1112,6 +1120,12 @@ impl Executor {
     /// `max_ms` in total. Returns `true` if the screen settled, `false` if it kept moving
     /// (video, animation) and the cap was hit. `max_ms == 0` is just [`Executor::settle`].
     pub fn settle_adaptive(&self, max_ms: u64) -> Result<bool> {
+        self.settle_in(None, max_ms)
+    }
+
+    /// The same for one part of the desktop: a video on another monitor is not waited for, and
+    /// less has to be captured.
+    pub fn settle_in(&self, view: Option<Rect>, max_ms: u64) -> Result<bool> {
         const POLL: Duration = Duration::from_millis(60);
         const SAME: f32 = 0.002;
         let start = Instant::now();
@@ -1121,7 +1135,7 @@ impl Executor {
         }
         let deadline = start + Duration::from_millis(max_ms);
         let thumb = |this: &Self| -> Option<Frame> {
-            this.platform.capture(None).ok().map(|f| f.downscale(256))
+            this.platform.capture(view).ok().map(|f| f.downscale(256))
         };
         let Some(mut prev) = thumb(self) else {
             return Ok(true); // can't look: the fixed pause has to do
