@@ -49,7 +49,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL,
     SetForegroundWindow, ShowWindow, WM_CLOSE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WindowFromPoint,
+    WM_RBUTTONUP, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WindowFromPoint,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -282,6 +283,14 @@ impl WindowsPlatform {
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
         pid == std::process::id()
+    }
+
+    /// The pointer that the app draws where it is about to act. It lets every click through, so
+    /// it is not "the assistant's own window over that spot".
+    fn is_own_pointer(h: HWND) -> bool {
+        let ex = unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32;
+        let through = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+        ex & through == through && Self::is_own(h)
     }
 
     fn window_rect(h: HWND) -> Rect {
@@ -989,7 +998,7 @@ impl Platform for WindowsPlatform {
         }
         Ok(all
             .into_iter()
-            .filter(|h| Self::is_on_screen(*h))
+            .filter(|h| Self::is_on_screen(*h) && !Self::is_own_pointer(*h))
             .map(|h| {
                 let ex = unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32;
                 ScreenWindow {

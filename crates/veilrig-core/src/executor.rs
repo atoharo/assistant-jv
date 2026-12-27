@@ -347,6 +347,7 @@ impl Executor {
     pub fn capture(&self, region: Option<Rect>) -> Result<Frame> {
         let mut hidden: Vec<Rect> = self.policy.config().blackout_regions.clone();
         hidden.extend(self.blocked_rects()?);
+        self.overlay.before_capture();
         let mut frame = self.platform.capture(region)?;
         hidden.extend(self.blocked_rects()?);
         let origin = region.map_or((0, 0), |r| (r.x.max(0), r.y.max(0)));
@@ -604,6 +605,14 @@ impl Executor {
     /// Point the AI cursor at `p` (best effort: overlay failures never affect the action).
     fn show_cursor(&self, p: Point) {
         let _ = self.overlay.draw(OverlayItem::Cursor { at: p });
+    }
+
+    /// Show that he is typing for as long as `press` takes, also when it fails.
+    fn show_typing<T>(&self, press: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _ = self.overlay.draw(OverlayItem::Typing { on: true });
+        let res = press();
+        let _ = self.overlay.draw(OverlayItem::Typing { on: false });
+        res
     }
 
     /// Move with the button held, through many small steps whatever the speed profile says.
@@ -933,17 +942,22 @@ impl Executor {
                 let back = self.pointer_to_restore();
                 self.show_cursor(Point::new(*x, *y));
                 self.move_smooth(Point::new(*x, *y))?;
+                let _ = self.overlay.draw(OverlayItem::Scroll {
+                    at: Point::new(*x, *y),
+                    dx: *dx,
+                    dy: *dy,
+                });
                 let res = self.platform.scroll(*dx, *dy);
                 self.restore(back);
                 res?;
                 Ok(ActionOutcome::ok())
             }
             Action::Type { text } => {
-                self.platform.type_text(text)?;
+                self.show_typing(|| self.platform.type_text(text))?;
                 Ok(ActionOutcome::ok())
             }
             Action::Key { keys } => {
-                self.press_chord(keys)?;
+                self.show_typing(|| self.press_chord(keys))?;
                 Ok(ActionOutcome::ok())
             }
             Action::Wait { ms } => {
@@ -1015,7 +1029,7 @@ impl Executor {
                     )));
                 }
                 self.show_cursor(node.center());
-                self.platform.a11y_set_text(&node, text)?;
+                self.show_typing(|| self.platform.a11y_set_text(&node, text))?;
                 Ok(ActionOutcome::msg(format!(
                     "set the text of {}",
                     node.label()

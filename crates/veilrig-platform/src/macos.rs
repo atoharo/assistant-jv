@@ -503,6 +503,12 @@ impl Win {
         self.layer == 0 && self.rect.width >= 40 && self.rect.height >= 24
     }
 
+    /// The pointer that the app draws where it is about to act. It lets every click through, so
+    /// it is not "the assistant's own window over that spot".
+    fn is_own_pointer(&self) -> bool {
+        self.pid == std::process::id() as i32 && self.layer == POINTER_LAYER as i64
+    }
+
     fn info(self, active: bool) -> WindowInfo {
         WindowInfo {
             id: self.id,
@@ -829,10 +835,9 @@ mod controls {
     /// helper asks for it. Returns whether this was the first time for this program.
     fn wake(e: &Element) -> bool {
         static AWAKE: Mutex<Option<HashSet<i32>>> = Mutex::new(None);
-        let mut pid = 0;
-        if unsafe { AXUIElementGetPid(ptr(e), &mut pid) } != 0 || pid <= 0 {
+        let Some(pid) = pid_of(e) else {
             return false;
-        }
+        };
         if !AWAKE
             .lock()
             .unwrap()
@@ -852,6 +857,12 @@ mod controls {
         set("AXManualAccessibility") || set("AXEnhancedUserInterface")
     }
 
+    /// The program an element belongs to.
+    fn pid_of(e: &Element) -> Option<i32> {
+        let mut pid = 0;
+        (unsafe { AXUIElementGetPid(ptr(e), &mut pid) } == 0 && pid > 0).then_some(pid)
+    }
+
     fn hit(sys: &Element, p: CGPoint) -> Result<Option<Element>> {
         let mut e: *mut c_void = std::ptr::null_mut();
         match unsafe { AXUIElementCopyElementAtPosition(ptr(sys), p.x as f32, p.y as f32, &mut e) }
@@ -866,8 +877,17 @@ mod controls {
     }
 
     /// The control at a global point; `browser` = the window there belongs to a web browser.
-    pub fn at(p: CGPoint, browser: bool) -> Result<Option<ControlInfo>> {
-        let sys = system()?;
+    /// `below` is the program whose ordinary window is there. The pointer that the app draws may
+    /// float over the spot, and is looked through by asking that program itself.
+    pub fn at(p: CGPoint, browser: bool, below: Option<i32>) -> Result<Option<ControlInfo>> {
+        let mut sys = system()?;
+        let me = std::process::id() as i32;
+        if let Some(pid) = below.filter(|pid| *pid != me)
+            && hit(&sys, p)?.is_some_and(|e| pid_of(&e) == Some(me))
+            && let Some(app) = own(unsafe { AXUIElementCreateApplication(pid) })
+        {
+            sys = app;
+        }
         let Some(mut e) = hit(&sys, p)? else {
             return Ok(None);
         };
@@ -1052,7 +1072,7 @@ impl Platform for MacPlatform {
         let me = std::process::id() as i32;
         let own: Vec<Rect> = window_list()?
             .into_iter()
-            .filter(|w| w.pid == me)
+            .filter(|w| w.pid == me && !w.is_own_pointer())
             .map(|w| w.rect)
             .collect();
         let mut frame = Frame::new(r.width, r.height, Self::capture_through_file(global)?)?;
@@ -1256,6 +1276,7 @@ impl Platform for MacPlatform {
         let mut first_of_front = true;
         Ok(window_list()?
             .into_iter()
+            .filter(|w| !w.is_own_pointer())
             .map(|w| {
                 let (own, solid) = (w.pid == me, w.ordinary());
                 // Our own small window floats above layer 0 and can still have the keyboard.
@@ -1275,11 +1296,13 @@ impl Platform for MacPlatform {
     }
 
     fn control_at(&self, at: Point) -> Result<Option<ControlInfo>> {
-        let browser = window_list()?
+        let below = window_list()?
             .into_iter()
-            .find(|w| w.ordinary() && w.rect.contains(at))
+            .find(|w| w.ordinary() && w.rect.contains(at));
+        let browser = below
+            .as_ref()
             .is_some_and(|w| veilrig_core::safety::is_browser(&w.owner));
-        controls::at(Self::to_global(at), browser)
+        controls::at(Self::to_global(at), browser, below.map(|w| w.pid))
     }
 
     fn focused_control(&self) -> Result<Option<ControlInfo>> {
@@ -1434,6 +1457,10 @@ pub fn count_apps() -> usize {
     }
     n
 }
+
+/// The window level of the pointer that the app draws for itself: above menus. No other window of
+/// the app may use it, because windows on it do not count as something that can be clicked.
+pub const POINTER_LAYER: isize = 102;
 
 /// The desktop's bounding box in points, as `(x, y, width, height)` in Core Graphics' global
 /// coordinates (origin at the top-left of the main display): where Veilrig's `(0, 0)` sits.

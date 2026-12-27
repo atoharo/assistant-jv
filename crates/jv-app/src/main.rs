@@ -8,6 +8,8 @@ mod demo;
 #[cfg(not(feature = "demo-only"))]
 mod engine;
 mod only_one;
+#[cfg(not(feature = "demo-only"))]
+mod pointer;
 #[cfg(debug_assertions)]
 mod shots;
 mod ui;

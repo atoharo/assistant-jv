@@ -990,7 +990,7 @@ mod tests {
         })
         .unwrap();
         e.execute(&Action::MouseMove { x: 9, y: 9 }).unwrap();
-        e.execute(&Action::Type { text: "x".into() }).unwrap(); // no cursor for typing
+        e.execute(&Action::Type { text: "x".into() }).unwrap();
         let got = rec.0.lock().unwrap().clone();
         let p = |x, y| Point::new(x, y);
         assert_eq!(
@@ -1002,7 +1002,14 @@ mod tests {
                 OverlayItem::Cursor { at: p(1, 2) },
                 OverlayItem::Cursor { at: p(3, 4) },
                 OverlayItem::Cursor { at: p(7, 8) },
+                OverlayItem::Scroll {
+                    at: p(7, 8),
+                    dx: 0,
+                    dy: 1
+                },
                 OverlayItem::Cursor { at: p(9, 9) },
+                OverlayItem::Typing { on: true },
+                OverlayItem::Typing { on: false },
             ]
         );
     }
