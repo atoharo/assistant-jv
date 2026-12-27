@@ -21,6 +21,7 @@ mod numbers;
 mod pack;
 mod pitch;
 mod player;
+mod room;
 mod shape;
 
 pub use pack::{PACK_BYTES, PackStatus, VoicePack, install_pack, pack_status};
@@ -36,9 +37,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 /// Engine speeds tried for a sentence, in order: the first good take wins, else the best.
-const SPEEDS: [f32; 3] = [1.34, 1.42, 1.28];
+const SPEEDS: [f32; 3] = [1.27, 1.35, 1.22];
 /// The ready-made phrases are made once and heard often: they get more tries.
-const MORE_SPEEDS: [f32; 7] = [1.34, 1.42, 1.28, 1.38, 1.46, 1.22, 1.5];
+const MORE_SPEEDS: [f32; 7] = [1.27, 1.35, 1.22, 1.31, 1.39, 1.16, 1.43];
 
 /// Made right after loading, so they are heard without any delay.
 const READY_MADE: &[&str] = &[
@@ -187,6 +188,19 @@ fn tidy_take(mut raw: Vec<f32>) -> Vec<f32> {
     shape::close_gaps(shape::trim(&raw))
 }
 
+/// Played a little slower, like a tape: deeper and with a larger chest, and free of the artefacts
+/// that changing the pitch alone leaves.
+fn deeper(take: &[f32]) -> Vec<f32> {
+    const BY: f64 = 0.95;
+    let r = player::Resampler::new(dsp::RATE);
+    (0..(take.len() as f64 / BY) as usize)
+        .map(|i| r.at(take, i as f64 * BY))
+        .collect()
+}
+
+/// How much of the can effect is in the voice.
+const METAL: f32 = 0.3;
+
 /// Level, pause, effect, loudness. The pause is long enough to hold the whole tail of the
 /// effect, so sentences can be made and played on their own.
 fn dress(mut take: Vec<f32>, pace: u32) -> Vec<f32> {
@@ -194,10 +208,16 @@ fn dress(mut take: Vec<f32>, pace: u32) -> Vec<f32> {
         return take;
     }
     shape::finish(&mut take);
+    let mut take = deeper(&take);
     let pause_ms = 210 + (take.len() * 10 / dsp::RATE as usize).min(30);
     let pause = pause_ms * dsp::RATE as usize / 1000 * 100 / pace.clamp(80, 120) as usize;
     take.resize(take.len() + pause, 0.0);
-    dsp::Can::new().process(&mut take);
+    // Mostly the natural voice, with a little of the metal in it.
+    let mut metal = take.clone();
+    dsp::Can::new().process(&mut metal);
+    for (x, m) in take.iter_mut().zip(metal) {
+        *x = (1.0 - METAL) * *x + METAL * m;
+    }
     dsp::level_out(&mut take, dsp::RATE);
     // The can rings on very quietly; end the pause in true silence.
     let n = take.len();
@@ -331,6 +351,17 @@ impl Voice {
         } else {
             1.0
         });
+    }
+
+    /// Like [`Voice::synthesize`], with the room around it: exactly what the loudspeaker plays.
+    pub fn synthesize_in_room(&self, text: &str) -> Result<Vec<f32>> {
+        let mut out = self.synthesize(text)?;
+        let mut room = room::Room::new(dsp::RATE);
+        out.resize(out.len() + dsp::RATE as usize, 0.0);
+        for x in &mut out {
+            *x = ((*x + room.step(*x)) * player::HEADROOM).clamp(-1.0, 1.0);
+        }
+        Ok(out)
     }
 
     /// The finished sound of `text`: 24 kHz mono, effect applied. Blocking.

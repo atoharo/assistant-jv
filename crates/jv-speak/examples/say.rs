@@ -31,7 +31,7 @@ async fn main() -> anyhow::Result<()> {
     println!("loaded in {:.2} s", t.elapsed().as_secs_f32());
     let (v, line) = (voice.clone(), text.clone());
     let t = Instant::now();
-    let x = tokio::task::spawn_blocking(move || v.synthesize(&line)).await??;
+    let x = tokio::task::spawn_blocking(move || v.synthesize_in_room(&line)).await??;
     let (took, secs) = (t.elapsed().as_secs_f32(), x.len() as f32 / 24_000.0);
     println!(
         "{secs:.2} s of speech in {took:.2} s (real-time factor {:.2})",

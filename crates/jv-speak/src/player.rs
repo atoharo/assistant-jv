@@ -5,6 +5,7 @@
 //! system player, so no audio headers are needed to build; without one it plays into nothing at
 //! the normal pace.
 
+use crate::room::Room;
 use anyhow::{Result, anyhow};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -20,7 +21,7 @@ const LINGER: Duration = Duration::from_secs(3);
 pub(crate) type Clip = Arc<Vec<f32>>;
 
 /// Band-limited interpolation between the voice's rate and the device's.
-struct Resampler {
+pub(crate) struct Resampler {
     rate: u32,
     half: usize,
     /// `PHASES + 1` rows of `2 * half` weights.
@@ -30,7 +31,7 @@ struct Resampler {
 const PHASES: usize = 256;
 
 impl Resampler {
-    fn new(rate: u32) -> Self {
+    pub fn new(rate: u32) -> Self {
         // For a device slower than the voice the filter gets lower and longer.
         let cut = (rate as f64 / VOICE_RATE).min(1.0) * 0.94;
         let half = (16.0 / cut).ceil() as usize;
@@ -53,7 +54,7 @@ impl Resampler {
     }
 
     /// The value of `x` at `pos` (in samples); outside `x` is silence.
-    fn at(&self, x: &[f32], pos: f64) -> f32 {
+    pub fn at(&self, x: &[f32], pos: f64) -> f32 {
         let whole = pos.floor();
         let phase = (pos - whole) * PHASES as f64;
         let (p, f) = (phase as usize, phase.fract() as f32);
@@ -95,7 +96,17 @@ enum End {
     Failed(String),
 }
 
+/// Leaves space for the room next to the voice.
+pub(crate) const HEADROOM: f32 = 0.92;
+
 pub(crate) struct Mixer {
+    room: Room,
+    /// How open the room is; closed quickly by a stop.
+    open: f32,
+    hushed: bool,
+    /// Tests look at the voice alone.
+    #[cfg(test)]
+    dry: bool,
     resampler: Resampler,
     now: Option<Playing>,
     queue: VecDeque<Clip>,
@@ -115,6 +126,11 @@ pub(crate) struct Mixer {
 impl Mixer {
     fn new() -> Self {
         Self {
+            room: Room::new(48_000),
+            open: 1.0,
+            hushed: false,
+            #[cfg(test)]
+            dry: false,
             resampler: Resampler::new(48_000),
             now: None,
             queue: VecDeque::new(),
@@ -142,6 +158,7 @@ impl Mixer {
         self.queue.clear();
         if let Some(p) = self.now.take() {
             self.dying = Some((p, 1.0));
+            self.hushed = true;
         }
         self.finish(how);
     }
@@ -157,6 +174,9 @@ impl Mixer {
         let fade = 1.0 / (FADE_S * self.resampler.rate as f32);
         let glide = 1.0 / (0.01 * self.resampler.rate as f32);
         let mut energy = 0f32;
+        if self.room.rate() != self.resampler.rate {
+            self.room = Room::new(self.resampler.rate);
+        }
         for frame in out.chunks_mut(channels) {
             let mut s = 0.0;
             if self.now.is_none() {
@@ -185,6 +205,24 @@ impl Mixer {
                 }
             }
             energy += s * s;
+            #[cfg(test)]
+            let wet = !self.dry;
+            #[cfg(not(test))]
+            let wet = true;
+            let s = if wet {
+                (s + self.room.step(s) * self.open) * HEADROOM
+            } else {
+                s
+            };
+            // After a stop the room falls silent with the voice. Emptied last, so that not even the
+            // end of the fade rings in it.
+            if self.hushed {
+                self.open = (self.open - fade).max(0.0);
+                if self.open <= 0.0 && self.dying.is_none() {
+                    self.room.clear();
+                    (self.open, self.hushed) = (1.0, false);
+                }
+            }
             self.volume_now += (self.volume - self.volume_now).clamp(-glide, glide);
             let v = (s * self.volume_now).clamp(-1.0, 1.0);
             for (c, o) in frame.iter_mut().enumerate() {
@@ -299,7 +337,9 @@ impl Player {
 
     /// Silence, now (with a short fade).
     pub fn stop(&self) {
-        self.shared.lock().stop(End::Stopped);
+        let mut m = self.shared.lock();
+        m.stop(End::Stopped);
+        m.hushed = true; // also when only the room still rings
     }
 
     /// Stop `job` only, if it is still the one running.
@@ -606,6 +646,31 @@ mod device {
 mod tests {
     use super::*;
 
+    fn dry_mixer() -> Mixer {
+        Mixer {
+            dry: true,
+            ..Mixer::new()
+        }
+    }
+
+    #[test]
+    fn the_room_rings_on_after_a_sentence_but_not_after_a_stop() {
+        let after = |stop: bool| {
+            let mut m = Mixer::new();
+            m.queue.push_back(Arc::new(vec![0.3; 12_000]));
+            m.render(&mut vec![0.0; 23_000], 1);
+            if stop {
+                m.stop(End::Stopped);
+            }
+            m.render(&mut vec![0.0; 2_400], 1); // 50 ms
+            let mut out = vec![0.0; 4_800];
+            m.render(&mut out, 1);
+            out.iter().fold(0f32, |a, s| a.max(s.abs()))
+        };
+        assert!(after(false) > 0.001);
+        assert_eq!(after(true), 0.0);
+    }
+
     fn sine(hz: f32, secs: f32) -> Clip {
         Arc::new(
             (0..(secs * 24_000.0) as usize)
@@ -615,7 +680,7 @@ mod tests {
     }
 
     fn mixer(rate: u32, clips: Vec<Clip>) -> Mixer {
-        let mut m = Mixer::new();
+        let mut m = dry_mixer();
         m.resampler = Resampler::new(rate);
         m.queue.extend(clips);
         m

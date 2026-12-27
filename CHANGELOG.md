@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.2
+
+- A calmer, slightly deeper and more natural voice, with a smooth room around it instead of the small metal can.
+
 ## 1.0.1
 
 - "Learn my voice" (Settings, Names and voice): read four sentences and ask without saying the name. Other people
