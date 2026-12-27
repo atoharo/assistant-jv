@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.7
+
+- macOS: updates keep the permissions. The app is now signed with the project's own certificate, so macOS sees every
+  version as the same app. Allow the permissions one last time after this update.
+- Updates keep all settings. One value that cannot be read no longer resets the others.
+
 ## 1.0.6
 
 - Talk over him: he stops, listens, and adds what you said to what he is doing. If it was only a noise, he goes on.
