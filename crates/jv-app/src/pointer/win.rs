@@ -140,8 +140,13 @@ fn paint(h: HWND, corner: Pos2, p: &Picture) {
         let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
         if !bitmap.is_null() && !bits.is_null() {
             let to = std::slice::from_raw_parts_mut(bits.cast::<u8>(), (side * side * 4) as usize);
-            for (to, c) in to.chunks_exact_mut(4).zip(p.rgba.chunks_exact(4)) {
-                to.copy_from_slice(&[c[2], c[1], c[0], c[3]]);
+            for (to, c) in to
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(p.rgba.as_chunks::<4>().0)
+            {
+                *to = [c[2], c[1], c[0], c[3]];
             }
             let old = SelectObject(dc, bitmap);
             let at = POINT {
