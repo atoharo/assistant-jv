@@ -20,6 +20,7 @@ pub mod monitors;
 pub mod overlay;
 pub mod paths;
 pub mod platform;
+pub mod playback;
 pub mod safety;
 pub mod secrets;
 pub mod sse;

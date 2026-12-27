@@ -187,6 +187,37 @@ pub trait Tts: Send + Sync {
     /// `text` will be spoken next: get it ready while something else is still heard, so that there
     /// is no gap. Returns at once.
     fn prepare(&self, _text: &str) {}
+    /// Go quiet at once but keep the place, until [`Tts::resume`], [`Tts::stop`] or
+    /// [`MAX_HOLD`](crate::playback::MAX_HOLD). What is spoken meanwhile waits too. Only for voices
+    /// whose [`Tts::take_played`] is `true`.
+    fn pause(&self) {}
+    fn resume(&self) {}
+    /// Drop what is being spoken, also while paused.
+    fn stop(&self) {}
+    /// Move the measurements of what was played since the last call to the end of `out`. `false`:
+    /// this voice can neither be paused nor compared with the microphone.
+    fn take_played(&self, _out: &mut Vec<crate::playback::Played>) -> bool {
+        false
+    }
+}
+
+/// How something said in the middle of a task is handed to the model. What the person said comes
+/// last, as they said it (see [`said_meanwhile`]).
+pub fn meanwhile(task: &str, said: &str) -> String {
+    format!(
+        "The person said something while you were working on this request: {task}\n\
+         That request still stands. Do what they add or change, together with it. First tell them in \
+         a few words that you heard it, then go on. If it is plainly not meant for you, ignore it \
+         and go on.{MEANWHILE}{said}"
+    )
+}
+const MEANWHILE: &str = "\nThey said: ";
+
+/// Only the person's own words from a message made by [`meanwhile`].
+pub fn said_meanwhile(message: &str) -> &str {
+    message
+        .split_once(MEANWHILE)
+        .map_or(message, |(_, said)| said)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -699,6 +730,20 @@ pub fn is_noise(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_said_meanwhile_carries_the_task_and_can_be_shown_alone() {
+        let m = meanwhile("make a 3D horse", "I also want a rider");
+        assert!(m.contains("make a 3D horse") && m.ends_with("I also want a rider"));
+        assert_eq!(said_meanwhile(&m), "I also want a rider");
+        assert_eq!(said_meanwhile("typed"), "typed");
+        // Connections look in the person's words for these; ours must not be taken for them.
+        for w in [
+            "remember", "forget", "note", "keep", "delete", "remove", "send",
+        ] {
+            assert!(!meanwhile("", "").to_lowercase().contains(w), "{w}");
+        }
+    }
 
     #[test]
     fn whisper_hallucinations_are_noise_but_real_requests_are_not() {

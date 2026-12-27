@@ -43,7 +43,10 @@ Version 2026-12-27.
   for a request if it sounds like one, whoever says it. If you let the app learn your voice, it also takes what
   **you** say for a request without its name whenever it sounds like a request or a question, even when you say it
   to someone else or on a call. When it has asked you something, it takes whatever you say within about 30 seconds
-  for the answer. Mute the microphone for such talks, or switch this off in Settings.
+  for the answer. While it talks, it goes quiet when somebody talks over it, turns what they say into text, and
+  takes that for a request if it sounds like one. While it talks or works on something, it takes **anything** the
+  voice it has learned says for an addition to that, even if it is said to someone else. Mute the microphone for
+  such talks, or switch this off in Settings.
 - Why: to notice the app's name, and to let you answer without repeating it.
 - How long: dropped right away when it is not taken for a request.
 

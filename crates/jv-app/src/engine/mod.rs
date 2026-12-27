@@ -639,6 +639,9 @@ impl Engine {
     fn mode(&self, l: &Live) -> Mode {
         if self.confirms.pending().is_some() {
             Mode::Asking
+        } else if self.speaker.is_paused() {
+            // Somebody talks over him: he listens.
+            Mode::Listening
         } else if self.speaker.is_speaking() {
             Mode::Speaking
         } else if self.is_running() && !l.thinking {

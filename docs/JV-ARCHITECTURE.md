@@ -13,6 +13,10 @@ New crates:
 | `jv-connect` | MCP connections (Notion, or any other the person adds), local memory, daily briefing |
 | `jv-app` | The desktop app: `contract.rs` (UI <-> engine), hologram UI, engine, setup, legal |
 
+Talking over him: the player measures what it plays (`veilrig-core/src/playback.rs`), `veilrig-voice/src/echo.rs`
+compares that with the microphone, and when somebody else talks the controller pauses him, listens, and then
+either stops him for good or lets him go on. Every pause ends by itself; a "yes" said over his voice never approves.
+
 Rules for every crate
 - Rust only. No API keys. No telemetry. Nothing leaves the computer except: requests to OpenAI for the
   signed-in person, the connections the person turned on, downloads from GitHub / Hugging Face, and the

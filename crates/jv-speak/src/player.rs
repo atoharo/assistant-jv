@@ -10,10 +10,15 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
+use veilrig_core::playback::{HOP, LevelMeter, MAX_HOLD, Played};
 
 const VOICE_RATE: f64 = crate::dsp::RATE as f64;
 /// How long a stopped sentence takes to fade out.
 const FADE_S: f32 = 0.015;
+/// How long going quiet for a pause takes.
+const HUSH_S: f32 = 0.008;
+/// Measurements kept for whoever compares them with the microphone (3 s).
+const MEASURED: usize = 300;
 /// The device is given back after this much quiet.
 const LINGER: Duration = Duration::from_secs(3);
 
@@ -105,6 +110,14 @@ pub(crate) struct Mixer {
     volume_now: f32,
     level: f32,
     rendered: Instant,
+    /// Quiet since, with the place kept.
+    paused: Option<Instant>,
+    /// 1.0 while speaking, 0.0 once a pause has gone quiet.
+    hush: f32,
+    meter: LevelMeter,
+    /// When the next measured piece leaves; an even clock, although blocks come unevenly.
+    due: Option<Instant>,
+    measured: VecDeque<Played>,
     /// The running job and whether all of it has been queued.
     job: u64,
     running: bool,
@@ -123,6 +136,11 @@ impl Mixer {
             volume_now: 1.0,
             level: 0.0,
             rendered: Instant::now(),
+            paused: None,
+            hush: 1.0,
+            meter: LevelMeter::new(48_000),
+            due: None,
+            measured: VecDeque::with_capacity(MEASURED + 1),
             job: 0,
             running: false,
             complete: false,
@@ -141,9 +159,31 @@ impl Mixer {
     fn stop(&mut self, how: End) {
         self.queue.clear();
         if let Some(p) = self.now.take() {
-            self.dying = Some((p, 1.0));
+            // What is already quiet makes no sound on its way out.
+            if self.hush > 0.0 {
+                self.dying = Some((p, self.hush));
+            }
         }
         self.finish(how);
+    }
+
+    /// Note how loud each pitch range is in what leaves for the loudspeaker.
+    fn measure(&mut self, s: f32, now: Instant) {
+        let Some(levels) = self.meter.push(s) else {
+            return;
+        };
+        let t = match self.due {
+            // Blocks are asked for early or late; the sound itself is even. A long wait is a gap.
+            Some(due) if now <= due + Duration::from_millis(40) => {
+                due + now.saturating_duration_since(due) / 200
+            }
+            _ => now,
+        };
+        self.due = Some(t + HOP);
+        if self.measured.len() >= MEASURED {
+            self.measured.pop_front();
+        }
+        self.measured.push_back((t, levels));
     }
 
     fn has_sound(&self) -> bool {
@@ -156,17 +196,31 @@ impl Mixer {
         let step = VOICE_RATE / self.resampler.rate as f64;
         let fade = 1.0 / (FADE_S * self.resampler.rate as f32);
         let glide = 1.0 / (0.01 * self.resampler.rate as f32);
+        let hush = 1.0 / (HUSH_S * self.resampler.rate as f32);
         let mut energy = 0f32;
+        let now = Instant::now();
+        if self.meter.rate() != self.resampler.rate.max(1_000) {
+            self.meter = LevelMeter::new(self.resampler.rate);
+        }
+        if self.paused.is_some_and(|t| t.elapsed() >= MAX_HOLD) {
+            self.paused = None; // whoever paused him has gone
+        }
         for frame in out.chunks_mut(channels) {
             let mut s = 0.0;
-            if self.now.is_none() {
+            self.hush = if self.paused.is_some() {
+                (self.hush - hush).max(0.0)
+            } else {
+                (self.hush + hush).min(1.0)
+            };
+            let held = self.paused.is_some() && self.hush == 0.0;
+            if self.now.is_none() && !held {
                 self.now = self
                     .queue
                     .pop_front()
                     .map(|clip| Playing { clip, pos: 0.0 });
             }
-            if let Some(p) = &mut self.now {
-                s = self.resampler.at(&p.clip, p.pos);
+            if let Some(p) = self.now.as_mut().filter(|_| !held) {
+                s = self.resampler.at(&p.clip, p.pos) * self.hush;
                 p.pos += step;
                 let over = p.pos - p.clip.len() as f64;
                 if over >= 0.0 {
@@ -187,6 +241,7 @@ impl Mixer {
             energy += s * s;
             self.volume_now += (self.volume - self.volume_now).clamp(-glide, glide);
             let v = (s * self.volume_now).clamp(-1.0, 1.0);
+            self.measure(v, now);
             for (c, o) in frame.iter_mut().enumerate() {
                 // Front left and right; surround speakers stay quiet.
                 *o = if c < 2 { v } else { 0.0 };
@@ -299,7 +354,27 @@ impl Player {
 
     /// Silence, now (with a short fade).
     pub fn stop(&self) {
-        self.shared.lock().stop(End::Stopped);
+        let mut m = self.shared.lock();
+        m.stop(End::Stopped);
+        m.paused = None;
+    }
+
+    /// Go quiet and keep the place. What is queued or begun meanwhile waits as well.
+    pub fn pause(&self) {
+        let mut m = self.shared.lock();
+        m.paused.get_or_insert_with(Instant::now);
+        if m.now.is_none() {
+            m.hush = 0.0; // nothing to fade out: what comes waits from its first sample
+        }
+    }
+
+    pub fn resume(&self) {
+        self.shared.lock().paused = None;
+    }
+
+    /// How loud each pitch range was in what has been played since the last call.
+    pub fn take_measured(&self, out: &mut Vec<Played>) {
+        out.extend(self.shared.lock().measured.drain(..));
     }
 
     /// Stop `job` only, if it is still the one running.
@@ -688,6 +763,69 @@ mod tests {
         }
         assert!(!m.has_sound() && !m.running);
         assert_eq!(m.ended.borrow().1, End::Stopped);
+    }
+
+    #[test]
+    fn a_pause_keeps_the_place_and_never_lasts_for_ever() {
+        let clip = sine(200.0, 1.0);
+        let mut whole = vec![0f32; 48_000];
+        mixer(48_000, vec![clip.clone()]).render(&mut whole, 1);
+        let mut m = mixer(48_000, vec![clip.clone(), clip]);
+        m.running = true;
+        let mut b = vec![0f32; 4800];
+        m.render(&mut b, 1);
+        m.paused = Some(Instant::now());
+        m.render(&mut b, 1);
+        assert!(b[480..].iter().all(|s| *s == 0.0), "quiet within 10 ms");
+        m.render(&mut b, 1);
+        assert!(b.iter().all(|s| *s == 0.0) && m.running && m.has_sound());
+        m.paused = None;
+        m.render(&mut b, 1);
+        // On from where it went quiet (384 samples), after a short fade in.
+        for (i, s) in b.iter().enumerate().skip(500) {
+            assert!((s - whole[4800 + 384 + i]).abs() < 0.01, "sample {i}");
+        }
+        assert!(b.windows(2).all(|w| (w[1] - w[0]).abs() < 0.02), "no click");
+        // Stopped while quiet: not even the fade is heard.
+        m.paused = Some(Instant::now());
+        m.render(&mut b, 1);
+        m.stop(End::Stopped);
+        assert!(!m.has_sound() && !m.running);
+        // Forgotten: he goes on by himself.
+        let mut m = mixer(48_000, vec![sine(200.0, 1.0)]);
+        m.paused = Instant::now().checked_sub(MAX_HOLD);
+        m.render(&mut b, 1);
+        assert!(m.paused.is_none() && b.iter().any(|s| s.abs() > 0.1));
+        // What was played is measured, evenly spaced, and silence measures nothing.
+        let t: Vec<Played> = m.measured.drain(..).collect();
+        assert_eq!(t.len(), 10);
+        assert!(t.windows(2).all(|w| w[1].0 - w[0].0 >= HOP));
+        assert!(t[5].1.iter().any(|l| *l > 1e-3));
+    }
+
+    #[tokio::test]
+    async fn a_new_text_waits_for_the_end_of_the_pause_and_stop_ends_it() {
+        let tape = Arc::new(Mutex::new(vec![]));
+        let p = Player::new(Output::Record(tape.clone()));
+        p.pause();
+        let job = p.begin();
+        assert!(p.push(job, sine(300.0, 0.2)));
+        p.complete(job);
+        let wait = Duration::from_millis(500);
+        assert!(tokio::time::timeout(wait, p.wait(job)).await.is_err());
+        assert!(tape.lock().unwrap().iter().all(|s| *s == 0.0));
+        p.resume();
+        tokio::time::timeout(Duration::from_secs(5), p.wait(job))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(tape.lock().unwrap().iter().any(|s| s.abs() > 0.2));
+        p.pause();
+        let job = p.begin();
+        p.push(job, sine(300.0, 0.2));
+        p.stop();
+        p.wait(job).await.unwrap();
+        assert!(p.shared.lock().paused.is_none(), "the next text is heard");
     }
 
     #[test]

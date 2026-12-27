@@ -178,7 +178,7 @@ async fn a_second_utterance_steers_the_running_session() {
     let s = s.unwrap();
     assert!(ev.contains(&VoiceEvent::Steered));
     assert!(s.events().iter().any(
-        |e| matches!(e, Event::UserMessage { text } if text == "Previous request: start a very long task; correction: use the other window instead")
+        |e| matches!(e, Event::UserMessage { text } if text.contains("start a very long task") && text.ends_with("They said: use the other window instead"))
     ), "a correction carries what was asked before it");
     s.stop("test");
     s.wait().await;

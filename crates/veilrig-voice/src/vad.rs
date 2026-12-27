@@ -96,6 +96,10 @@ pub struct Vad {
     voice_level: f32,
     now_level: f32,
     paused: bool,
+    /// After [`Vad::begin`]: this many frames may still hold the assistant's own voice.
+    settle: u32,
+    /// Frames with a voice since the utterance began, those of `settle` not counted.
+    clean: u32,
 }
 
 /// Speech this much quieter than the person who is talking comes from further away: a television,
@@ -130,7 +134,30 @@ impl Vad {
             voice_level: 0.0,
             now_level: 0.0,
             paused: false,
+            settle: 0,
+            clean: 0,
         }
+    }
+
+    /// Start an utterance with sound that was collected elsewhere: somebody talked over the
+    /// assistant. For the next `settle_ms` his voice may still be in the room.
+    pub fn begin(&mut self, sound: Vec<i16>, settle_ms: u32) {
+        self.reset();
+        self.speaking = true;
+        self.utterance = sound;
+        self.settle = settle_ms / self.cfg.frame_ms;
+        self.clean = 0;
+    }
+
+    /// Is there a voice in this sound? For the time when it is not listened to otherwise, so that
+    /// the detector keeps following the microphone. Without a detector: always true.
+    pub fn hears_voice(&mut self, samples: &[i16]) -> bool {
+        self.detector.as_mut().is_none_or(|d| d(samples))
+    }
+
+    /// How much somebody has said that certainly is not the assistant's own voice.
+    pub fn clean_ms(&self) -> u32 {
+        self.clean * self.cfg.frame_ms
     }
 
     /// Let this decide what is speech, instead of loudness alone. Background sound then no longer
@@ -171,6 +198,7 @@ impl Vad {
         self.silent_frames = 0;
         self.voice_level = 0.0;
         self.paused = false;
+        self.settle = 0;
     }
 
     /// Has the sound been one even noise for the last seconds? Then that is the room now.
@@ -240,6 +268,7 @@ impl Vad {
                 self.silent_frames = 0;
                 self.voice_level = self.now_level;
                 self.paused = false;
+                (self.settle, self.clean) = (0, self.cfg.start_frames);
                 self.utterance = self.preroll.drain(..).flatten().collect();
                 events.push(VadEvent::SpeechStart);
             }
@@ -251,7 +280,15 @@ impl Vad {
             self.floor = level;
             return;
         }
-        if loud {
+        let settling = self.settle > 0;
+        self.settle = self.settle.saturating_sub(1);
+        if loud && !settling {
+            self.clean += 1;
+        }
+        if loud && settling {
+            // The room still sounds. How loud the person is will be seen after that.
+            self.silent_frames = 0;
+        } else if loud {
             self.silent_frames = 0;
             // Follows the loud parts quickly and forgets them slowly (halves in about 3 s).
             self.voice_level = self.now_level.max(0.995 * self.voice_level);

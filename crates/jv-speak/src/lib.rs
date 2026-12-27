@@ -404,12 +404,18 @@ impl Voice {
         let (work, text, dropped) = (inner.clone(), text.to_string(), guard.dropped.clone());
         let maker = tokio::task::spawn_blocking(move || -> Result<()> {
             let wanted = || !work.stopped_since(start) && !dropped.load(Ordering::SeqCst);
+            // A piece of a sentence, said early to answer sooner, need not end low.
+            let speeds = if text.trim_end().ends_with([',', ';', ':']) {
+                &SPEEDS[..1]
+            } else {
+                &SPEEDS[..]
+            };
             for s in work.sentences(&text) {
                 // Two sentences ahead is enough; more would be wasted when someone says stop.
                 while work.player.waiting() >= 2 && wanted() {
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                let Some(clip) = work.make(&s, &SPEEDS, &wanted)? else {
+                let Some(clip) = work.make(&s, speeds, &wanted)? else {
                     return Ok(());
                 };
                 if !wanted() || !work.player.push(job, clip) {
@@ -444,6 +450,16 @@ impl Voice {
     pub fn stop(&self) {
         self.inner.stops.fetch_add(1, Ordering::SeqCst);
         self.inner.player.stop();
+    }
+
+    /// Go quiet within 10 ms and keep the place. [`Voice::resume`] goes on from there,
+    /// [`Voice::stop`] drops the rest. A forgotten pause ends by itself.
+    pub fn pause(&self) {
+        self.inner.player.pause();
+    }
+
+    pub fn resume(&self) {
+        self.inner.player.resume();
     }
 
     /// True from the call to [`Voice::say`] until the last word was heard or it was stopped.
@@ -532,6 +548,23 @@ impl veilrig_core::audio::Tts for Voice {
         self.say(text)
             .await
             .map_err(|e| veilrig_core::Error::platform(e.to_string()))
+    }
+
+    fn pause(&self) {
+        Voice::pause(self);
+    }
+
+    fn resume(&self) {
+        Voice::resume(self);
+    }
+
+    fn stop(&self) {
+        Voice::stop(self);
+    }
+
+    fn take_played(&self, out: &mut Vec<veilrig_core::playback::Played>) -> bool {
+        self.inner.player.take_measured(out);
+        true
     }
 }
 

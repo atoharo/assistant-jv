@@ -8,6 +8,7 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use veilrig_agent::{Agent, Session, StartOptions};
+use veilrig_core::audio::{meanwhile, said_meanwhile};
 use veilrig_core::config::{BargeIn, Config, ProviderKind, SttKind};
 use veilrig_core::confirm::ConfirmBroker;
 use veilrig_core::event::{Event, SessionState};
@@ -112,7 +113,8 @@ impl Engine {
         };
         v.ignore_unaddressed = true;
         v.wake_words = vec![s.assistant_name.clone()];
-        v.barge_in = BargeIn::Off;
+        // He goes quiet when somebody talks over him, and listens.
+        v.barge_in = BargeIn::Auto;
         // He starts to answer while ChatGPT is still writing.
         v.narrate = true;
         v.speak = true;
@@ -286,7 +288,7 @@ impl Engine {
             Event::UserMessage { text } => {
                 said.now.clear();
                 self.edit(|l| {
-                    l.sub = short(text, 160);
+                    l.sub = short(said_meanwhile(text), 160);
                     l.thinking = true;
                 })
             }
@@ -514,7 +516,7 @@ impl Engine {
                 mine.upgrade().is_some_and(|e| {
                     // One task at a time: words said meanwhile belong to the one under way.
                     if let Some(s) = e.live_session() {
-                        s.send_message(t.to_string());
+                        s.send_message(meanwhile(s.task(), t));
                         return true;
                     }
                     e.handled_here(t)
@@ -592,6 +594,9 @@ impl Engine {
                 l.understanding = true;
                 l.hearing = false;
             }),
+            // He has just gone quiet to listen; `mode` sees that he is paused.
+            VoiceEvent::Hushed => self.edit(|l| l.hearing = true),
+            VoiceEvent::GoesOn => self.edit(|l| l.hearing = false),
             VoiceEvent::Called => {
                 self.edit(|l| {
                     l.hearing = true;

@@ -378,7 +378,9 @@ pub enum BargeIn {
     #[default]
     Off,
     /// Speech must be clearly louder than the room to interrupt (a higher threshold while the
-    /// agent is talking), so its own voice through speakers is less likely to trigger it.
+    /// agent is talking), so its own voice through speakers is less likely to trigger it. With a
+    /// name to listen for and a voice that can pause, it goes quiet when somebody talks over it,
+    /// listens, and goes on if that was not meant for it.
     Auto,
     /// Any speech interrupts.
     Always,

@@ -13,6 +13,7 @@ use tokio::process::Command;
 use tokio::task::JoinHandle;
 use veilrig_core::audio::Tts;
 use veilrig_core::config::{TtsKind, VoiceConfig};
+use veilrig_core::playback::{MAX_HOLD, Played};
 use veilrig_core::{Error, Result};
 
 fn on_path(bin: &str) -> bool {
@@ -385,6 +386,26 @@ pub fn split_sentences(text: &str) -> Vec<String> {
 #[derive(Debug, Default)]
 pub struct SentenceBuffer {
     pending: String,
+    /// Something came out already.
+    begun: bool,
+}
+
+/// An answer begins with a piece of its first sentence of at least this many words, if there is a
+/// comma to break at: that is heard much sooner than the whole sentence.
+const FIRST_WORDS: usize = 3;
+/// Shorter sentences are made quickly enough as they are.
+const LONG_FIRST: usize = 60;
+
+/// Where the first clause ends, when more follows.
+fn first_clause(text: &str) -> Option<usize> {
+    text.char_indices()
+        .filter(|(i, c)| {
+            matches!(c, ',' | ';' | ':')
+                && text[i + 1..].starts_with(char::is_whitespace)
+                && !text[i + 1..].trim().is_empty()
+        })
+        .map(|(i, _)| i + 1)
+        .find(|end| text[..*end].split_whitespace().count() >= FIRST_WORDS)
 }
 
 impl SentenceBuffer {
@@ -406,9 +427,12 @@ impl SentenceBuffer {
             })
             .map(|(i, c)| i + c.len_utf8())
             .next_back();
-        let Some(cut) = cut else {
+        // Nothing was said yet and no sentence is complete: a first piece will do.
+        let clause = || first_clause(&self.pending).filter(|_| !self.begun);
+        let Some(cut) = cut.or_else(clause) else {
             return vec![];
         };
+        self.begun = true;
         let done: String = self.pending[..cut].to_string();
         self.pending = self.pending[cut..].trim_start().to_string();
         split_sentences(&done)
@@ -436,47 +460,36 @@ pub fn announce_with(speaker: &Arc<Speaker>, session: &veilrig_agent::Session, n
     tokio::spawn(async move {
         let mut buf = SentenceBuffer::default();
         let mut narrated = String::new();
-        // A long answer is not read to the end: it is on the screen, and he cannot be interrupted
-        // by voice while he talks.
-        let (mut said, mut cut) = (0usize, false);
-        let voice = speaker.clone();
-        let mut aloud = move |s: String| {
-            if cut {
-                return;
-            }
-            if said > 0 && said + s.chars().count() > voice.max_chars {
-                cut = true;
-                voice.enqueue("The rest is on the screen.");
-                return;
-            }
-            said += s.chars().count();
-            voice.enqueue(&s);
+        let mut aloud = Aloud {
+            speaker: speaker.clone(),
+            said: 0,
+            cut: false,
         };
         let mut handle = |e: &Event| match e {
             Event::Thinking { text } if narrate => {
                 narrated.push_str(text);
                 for s in buf.push(text) {
-                    aloud(s);
+                    aloud.say(&s);
                 }
                 false
             }
             Event::ActionStarted { .. } if narrate => {
                 // A new step starts a new thought: speak what is left of the last one.
                 for s in buf.finish() {
-                    aloud(s);
+                    aloud.say(&s);
                 }
                 false
             }
             Event::Finished { summary } => {
                 if narrate {
                     for s in buf.finish() {
-                        aloud(s);
+                        aloud.say(&s);
                     }
                     if veilrig_core::audio::echo_overlap(summary, &narrated) < 0.9
                         && !veilrig_core::audio::is_piece_of(summary, &narrated)
                     {
                         for s in split_sentences(summary) {
-                            aloud(s);
+                            aloud.say(&s);
                         }
                     }
                 } else {
@@ -489,9 +502,12 @@ pub fn announce_with(speaker: &Arc<Speaker>, session: &veilrig_agent::Session, n
                 speaker.enqueue_text(&format!("Something went wrong. {message}"));
                 true
             }
-            // The person corrected something: the half sentence is not finished.
+            // The person added or corrected something: what was still to be said is out of date,
+            // and what comes now is a new answer.
             Event::UserMessage { .. } => {
+                speaker.stop();
                 buf = SentenceBuffer::default();
+                (aloud.said, aloud.cut) = (0, false);
                 false
             }
             Event::Stopped { .. } => {
@@ -513,6 +529,29 @@ pub fn announce_with(speaker: &Arc<Speaker>, session: &veilrig_agent::Session, n
     });
 }
 
+/// Reads an answer sentence by sentence, but not a long one to the end: it is on the screen.
+struct Aloud {
+    speaker: Arc<Speaker>,
+    said: usize,
+    cut: bool,
+}
+
+impl Aloud {
+    fn say(&mut self, sentence: &str) {
+        if self.cut {
+            return;
+        }
+        let n = sentence.chars().count();
+        if self.said > 0 && self.said + n > self.speaker.max_chars {
+            self.cut = true;
+            self.speaker.enqueue("The rest is on the screen.");
+            return;
+        }
+        self.said += n;
+        self.speaker.enqueue(sentence);
+    }
+}
+
 /// What the speaker is doing; one lock so the queue and the "is a worker running" flag can never
 /// disagree (a sentence queued just as the worker finishes is never stranded).
 #[derive(Default)]
@@ -523,6 +562,8 @@ struct Core {
     /// Sentences that were played, newest last, with the time each was last heard (for
     /// recognising our own echo).
     recent: VecDeque<(String, Instant)>,
+    /// Quiet since, with the place kept.
+    paused: Option<Instant>,
 }
 
 /// Speaks one sentence at a time, in order; `say` replaces whatever is playing, `enqueue` adds to
@@ -580,7 +621,13 @@ impl Speaker {
             return;
         }
         let mut core = self.core.lock().unwrap();
-        Self::stop_locked(&mut core);
+        // Somebody is talking: the new text waits until they are done, like the old one did.
+        let paused = core.paused;
+        self.stop_locked(&mut core);
+        if paused.is_some() {
+            core.paused = paused;
+            self.tts.pause();
+        }
         self.push_locked(&mut core, sentences);
     }
 
@@ -598,6 +645,14 @@ impl Speaker {
 
     fn push_locked(&self, core: &mut Core, sentences: Vec<String>) {
         let was_empty = core.queue.is_empty();
+        let mut sentences = sentences;
+        if !core.running
+            && let Some(first) = sentences.first_mut().filter(|s| s.len() > LONG_FIRST)
+            && let Some(end) = first_clause(first)
+        {
+            let rest = first.split_off(end).trim_start().to_string();
+            sentences.insert(1, rest);
+        }
         core.queue
             .extend(sentences.into_iter().filter(|s| !s.is_empty()));
         let Some(next) = core.queue.front() else {
@@ -625,6 +680,9 @@ impl Speaker {
                         }
                         None => {
                             c.running = false;
+                            if c.paused.take().is_some() {
+                                tts.resume(); // paused in the very last moment
+                            }
                             return;
                         }
                     };
@@ -651,6 +709,35 @@ impl Speaker {
         self.core.lock().unwrap().running
     }
 
+    /// Go quiet at once and keep the place, if something is being said. False: nothing is.
+    pub fn pause(&self) -> bool {
+        let mut core = self.core.lock().unwrap();
+        if core.running && core.paused.is_none_or(|t| t.elapsed() >= MAX_HOLD) {
+            core.paused = Some(Instant::now());
+            self.tts.pause();
+        }
+        core.running
+    }
+
+    /// Go on after [`Speaker::pause`].
+    pub fn resume(&self) {
+        let mut core = self.core.lock().unwrap();
+        if core.paused.take().is_some() {
+            self.tts.resume();
+        }
+    }
+
+    /// Quiet in the middle of something ([`Speaker::is_speaking`] stays true).
+    pub fn is_paused(&self) -> bool {
+        let core = self.core.lock().unwrap();
+        core.running && core.paused.is_some_and(|t| t.elapsed() < MAX_HOLD)
+    }
+
+    /// See [`Tts::take_played`].
+    pub fn take_played(&self, out: &mut Vec<Played>) -> bool {
+        self.tts.take_played(out)
+    }
+
     /// The sentence that is playing or was played last.
     pub fn last_sentence(&self) -> Option<String> {
         self.core
@@ -673,8 +760,15 @@ impl Speaker {
             .join(" ")
     }
 
-    fn stop_locked(core: &mut Core) {
+    fn stop_locked(&self, core: &mut Core) {
         core.queue.clear();
+        // Before the pause ends, or a moment of the old text would be heard.
+        if core.running {
+            self.tts.stop();
+        }
+        if core.paused.take().is_some() {
+            self.tts.resume();
+        }
         if core.running
             && let Some(last) = core.recent.back_mut()
         {
@@ -688,7 +782,7 @@ impl Speaker {
 
     /// Cut off any speech in progress and forget what was queued.
     pub fn stop(&self) {
-        Self::stop_locked(&mut self.core.lock().unwrap());
+        self.stop_locked(&mut self.core.lock().unwrap());
     }
 }
 
@@ -742,6 +836,21 @@ mod tests {
             split_sentences("Wait… what? Fine."),
             ["Wait…", "what?", "Fine."]
         );
+    }
+
+    #[test]
+    fn an_answer_begins_with_its_first_clause_and_only_that_is_cut() {
+        let mut b = SentenceBuffer::default();
+        assert!(b.push("Right, sir").is_empty(), "too short to stand alone");
+        assert_eq!(b.push(", the horse is"), Vec::<String>::new());
+        assert_eq!(b.push(" ready, and "), ["Right, sir, the horse is ready,"]);
+        assert!(b.push("it has a saddle, a rider and").is_empty());
+        assert_eq!(
+            b.push(" a hat. Next"),
+            ["and it has a saddle, a rider and a hat."]
+        );
+        assert_eq!(first_clause("It costs 1,000 pesos, all in,"), Some(21));
+        assert_eq!(first_clause("One two three,"), None, "nothing follows yet");
     }
 
     #[test]
