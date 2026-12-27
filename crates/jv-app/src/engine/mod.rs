@@ -80,6 +80,8 @@ pub struct Engine {
     mouth: Mouth,
     speaker: Arc<Speaker>,
     confirms: Arc<ConfirmBroker>,
+    /// The last minutes of the conversation, for the voice and the typed requests alike.
+    talk: veilrig_agent::Talk,
     current: Mutex<Option<Session>>,
     listening: Mutex<Option<Listening>>,
     kill: Mutex<Option<KillSwitch>>,
@@ -147,6 +149,7 @@ impl Engine {
             mouth,
             speaker,
             confirms,
+            talk: Default::default(),
             current: Mutex::new(None),
             listening: Mutex::new(None),
             kill: Mutex::new(None),
@@ -555,6 +558,7 @@ impl Engine {
         let needs_restart = old.assistant_name != new.assistant_name
             || old.user_name != new.user_name
             || old.name_free != new.name_free
+            || old.full_control != new.full_control
             || old.language != new.language
             || old.model != new.model
             || old.blocked != new.blocked;
@@ -635,6 +639,7 @@ impl Engine {
             }
             me.downloading.store(false, Ordering::SeqCst);
             // First what matters most: the agreement, the settings and the sign-in.
+            me.talk.forget();
             let _ = std::fs::remove_file(me.dir.join("settings.json"));
             let _ = store::forget_voice(&me.dir);
             me.gpt.use_another_account().await;
@@ -792,6 +797,7 @@ impl Backend for Engine {
                 self.refresh_account();
             }
             Action::SignOut => {
+                self.talk.forget();
                 let me = self.arc();
                 self.rt.spawn(async move {
                     me.gpt.sign_out().await;

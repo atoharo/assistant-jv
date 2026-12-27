@@ -203,6 +203,11 @@ impl SpeedProfile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentConfig {
+    /// Do not take "I will open it" for a finished task: ask once whether everything asked for is
+    /// done, and look at the screen before believing a `done` that came with the last action.
+    pub finish_what_was_asked: bool,
+    /// When the person moves the mouse, wait until they let go and go on, instead of giving up.
+    pub resume_after_mouse: bool,
     pub speed: SpeedProfile,
     /// Multiplier on mouse travel speed (2.0 = twice as fast, 0 = teleport).
     pub mouse_speed: f32,
@@ -256,6 +261,8 @@ pub struct AgentConfig {
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
+            finish_what_was_asked: false,
+            resume_after_mouse: false,
             speed: SpeedProfile::Default,
             mouse_speed: 1.0,
             restore_pointer: true,

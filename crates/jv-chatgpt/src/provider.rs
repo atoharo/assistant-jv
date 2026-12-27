@@ -204,8 +204,13 @@ fn pair_up(items: Vec<Value>) -> Vec<Value> {
 }
 
 /// `temperature` and `max_tokens` are left out on purpose: plan use refuses both.
-fn build_body(model: &str, req: &ModelRequest, input: &[Value]) -> Value {
+/// `brief`: think only a little before acting. A person is waiting, and every step on the screen is
+/// checked with the next picture anyway.
+fn build_body(model: &str, req: &ModelRequest, input: &[Value], brief: bool) -> Value {
     let mut body = json!({"model": model, "store": false, "stream": true, "input": input});
+    if brief {
+        body["reasoning"] = json!({"effort": "low"});
+    }
     if let Some(s) = req.system.as_deref().filter(|s| !s.is_empty()) {
         body["instructions"] = json!(s);
     }
@@ -258,10 +263,16 @@ impl ModelProvider for Provider {
         };
         let owner = format!("{} {model}", self.gpt.client_id());
         let mut apart = self.pictures_apart.load(Ordering::Relaxed);
+        let mut brief = !self.gpt.0.own_pace.load(Ordering::Relaxed);
         let (mut tried_apart, mut forgot) = (false, false);
         let resp = loop {
             let input = convert(&req.messages, &guard(&self.turns), &owner, apart);
-            let body = Bytes::from(serde_json::to_vec(&build_body(&model, &req, &input.items))?);
+            let body = Bytes::from(serde_json::to_vec(&build_body(
+                &model,
+                &req,
+                &input.items,
+                brief,
+            ))?);
             let f = match self.gpt.call("/responses", Some(body)).await {
                 Ok(r) => break r,
                 Err(f) => f,
@@ -270,6 +281,15 @@ impl ModelProvider for Provider {
                 // The remembered reasoning cannot be read any more: go on without it.
                 forgot = true;
                 guard(&self.turns).retain(|t| t.owner != owner);
+            } else if f.status == 400
+                && brief
+                && !(input.pictures_in_output && !tried_apart)
+                && !matches!(
+                    f.code.as_str(),
+                    "context_length_exceeded" | "model_not_found"
+                )
+            {
+                brief = false;
             } else if f.status == 400
                 && !matches!(
                     f.code.as_str(),
@@ -288,6 +308,9 @@ impl ModelProvider for Provider {
                 return Err(f.error.into());
             }
         };
+        if !brief {
+            self.gpt.0.own_pace.store(true, Ordering::Relaxed);
+        }
         if tried_apart {
             self.pictures_apart.store(true, Ordering::Relaxed);
         }

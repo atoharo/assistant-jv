@@ -682,7 +682,7 @@ async fn which_errors_are_repeated() {
             400,
             "subscription_sharing_unsupported_capability",
             Problem::Other,
-            1,
+            2, // once more without the wish for brief thinking
         ),
         (
             503,
@@ -806,6 +806,7 @@ async fn text_and_two_tool_calls() {
         *first,
         json!({
             "model": "model-b", "store": false, "stream": true, "instructions": "be kind",
+            "reasoning": {"effort": "low"},
             "input": [{"role": "user", "content": [{"type": "input_text", "text": "prompt-secret"}]}],
             "tools": [{"type": "namespace", "name": "assistant",
                 "description": first["tools"][0]["description"],
@@ -861,6 +862,29 @@ async fn it_adapts_when_pictures_or_old_reasoning_are_refused() {
     assert_eq!(output(2)[1]["type"], "input_image");
     assert_eq!(output(3), "ok");
     assert_eq!(output(4), "ok", "what worked is remembered");
+}
+
+#[tokio::test]
+async fn it_asks_for_brief_thinking_until_a_model_refuses_that() {
+    let w = World::signed_in().await;
+    let p = w.gpt.provider(None);
+    w.sim().answers = [
+        two_calls(),
+        refused(400, "unsupported_value"),
+        two_calls(),
+        two_calls(),
+    ]
+    .into();
+    for _ in 0..3 {
+        p.complete(hello()).await.unwrap();
+    }
+    let sim = w.sim();
+    let effort: Vec<_> = sim
+        .calls
+        .iter()
+        .map(|c| c["reasoning"]["effort"].as_str())
+        .collect();
+    assert_eq!(effort, [Some("low"), Some("low"), None, None]);
 }
 
 #[tokio::test]
@@ -1095,7 +1119,12 @@ fn keep_the_log() {
 #[tokio::test]
 async fn nothing_private_is_logged() {
     let w = World::signed_in().await;
-    w.sim().answers = [refused(400, "at_first"), two_calls()].into();
+    w.sim().answers = [
+        refused(400, "at_first"),
+        refused(400, "at_first"),
+        two_calls(),
+    ]
+    .into();
     assert_eq!(problem(w.ask(hello()).await), Problem::Other);
     w.ask(hello()).await.unwrap();
     w.sim().claims = json!({"nonce": "wrong"});

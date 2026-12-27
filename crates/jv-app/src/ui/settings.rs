@@ -26,7 +26,7 @@ pub enum Section {
 const SECTIONS: [(Section, &str); 8] = [
     (Section::You, "Names and voice"),
     (Section::Screen, "Window and start"),
-    (Section::Safety, "Blocked apps"),
+    (Section::Safety, "Control and safety"),
     (Section::Connections, "Connections"),
     (Section::Memory, "What I remember"),
     (Section::Activity, "Activity"),
@@ -402,6 +402,19 @@ impl App {
     }
 
     fn blocked(&mut self, ui: &mut Ui) {
+        title(ui, "Control");
+        tick(
+            ui,
+            &mut self.edit.draft.full_control,
+            "Full control: work without stopping to ask",
+        );
+        small(
+            ui,
+            "I then close windows, and click buttons I cannot read the name of, without asking. Such a \
+             button could do something you did not want. I still ask before paying, deleting, sending \
+             and running commands.",
+        );
+        ui.add_space(10.0);
         title(ui, "Blocked apps");
         ui.label("I stay away from windows with one of these words in the title. It goes by the title only, \
              so it can miss one.");

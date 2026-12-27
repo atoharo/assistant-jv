@@ -3,22 +3,57 @@
 use super::{Engine, permissions, speech, words};
 use crate::contract::*;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use veilrig_agent::{Agent, Session, StartOptions};
 use veilrig_core::config::{BargeIn, Config, ProviderKind, SttKind};
+use veilrig_core::confirm::ConfirmBroker;
 use veilrig_core::event::{Event, SessionState};
+use veilrig_core::executor::Confirmer;
 use veilrig_core::model::ModelProvider;
+use veilrig_core::safety::{ConfirmKind, ConfirmRequest};
 use veilrig_core::tools::DEFAULT_SYSTEM_PROMPT;
 use veilrig_voice::{VoiceCommand, VoiceController, VoiceEvent, mic::Mic, pack};
+
+/// Who is asked before a risky step.
+struct Asks {
+    person: Arc<ConfirmBroker>,
+    full_control: bool,
+}
+
+/// With "full control" only these go ahead without a question. Money, deleting, sending and commands
+/// always need the person.
+fn goes_ahead(kind: ConfirmKind) -> bool {
+    matches!(kind, ConfirmKind::Unknown | ConfirmKind::Close)
+}
+
+impl Confirmer for Asks {
+    fn confirm(&self, action: &veilrig_core::action::Action, reason: &str) -> bool {
+        self.person.confirm(action, reason)
+    }
+    fn confirm_until(
+        &self,
+        action: &veilrig_core::action::Action,
+        reason: &str,
+        stop: &AtomicBool,
+    ) -> bool {
+        self.person.confirm_until(action, reason, stop)
+    }
+    fn confirm_request(
+        &self,
+        action: &veilrig_core::action::Action,
+        r: &ConfirmRequest,
+        stop: &AtomicBool,
+    ) -> bool {
+        (self.full_control && goes_ahead(r.kind)) || self.person.confirm_request(action, r, stop)
+    }
+}
 
 /// What was said during a task, so that nothing is said twice.
 #[derive(Default)]
 pub(super) struct Said {
-    /// The last step that was announced.
-    step: String,
     /// What ChatGPT wrote since the last step.
     now: String,
 }
@@ -46,6 +81,14 @@ impl Engine {
         c.provider.kind = ProviderKind::Mock;
         c.agent.show_overlay = false;
         c.agent.confirm_timeout_s = 60;
+        c.agent.finish_what_was_asked = true;
+        c.agent.resume_after_mouse = true;
+        c.agent.max_steps = 150;
+        // The picture after each step shows whether it worked, so there is no need for long pauses.
+        c.agent.speed = veilrig_core::config::SpeedProfile::Fastest;
+        c.agent.settle_max_ms = 700;
+        // Small text and buttons stay readable.
+        c.agent.max_image_side = 1536;
         c.agent.system_prompt = Some(format!(
             "{}{}",
             DEFAULT_SYSTEM_PROMPT
@@ -85,8 +128,13 @@ impl Engine {
         }
         let platform = veilrig_platform::default_platform()
             .map_err(|_| "I cannot reach the screen of this computer.".to_string())?;
+        let confirmer = Arc::new(Asks {
+            person: self.confirms.clone(),
+            full_control: self.settings().full_control,
+        });
         Ok(Agent::new(platform, self.provider(), self.config())
-            .with_confirmer(self.confirms.clone())
+            .with_talk(self.talk.clone())
+            .with_confirmer(confirmer)
             .with_extra_tools(self.connect.tools()))
     }
 
@@ -253,13 +301,8 @@ impl Engine {
                 } else {
                     self.edit(|l| l.thinking = false);
                 }
-                // He says what he is doing, once per step that matters.
-                // Not when ChatGPT has just said it in its own words.
-                let told = !std::mem::take(&mut said.now).trim().is_empty();
-                if let Some(t) = words::spoken(action).filter(|t| !told && *t != said.step) {
-                    said.step = t.clone();
-                    self.say_next(&t);
-                }
+                // The list shows the step. Saying it too would keep him from listening.
+                said.now.clear();
             }
             Event::ActionFinished {
                 action, outcome, ..
@@ -722,4 +765,40 @@ fn short(t: &str, max: usize) -> String {
     }
     let cut: String = t.chars().take(max - 1).collect();
     format!("{}…", cut.trim_end())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_control_still_asks_about_what_cannot_be_taken_back() {
+        let ask = |kind, full_control| {
+            let a = Asks {
+                person: Arc::new(ConfirmBroker::new(std::time::Duration::from_millis(1))),
+                full_control,
+            };
+            let action = veilrig_core::action::Action::Key { keys: "a".into() };
+            let r = ConfirmRequest {
+                kind,
+                control: None,
+                app: None,
+                reason: "?".into(),
+                text: None,
+            };
+            a.confirm_request(&action, &r, &AtomicBool::new(false))
+        };
+        for k in [ConfirmKind::Unknown, ConfirmKind::Close] {
+            assert!(ask(k, true) && !ask(k, false));
+        }
+        for k in [
+            ConfirmKind::Pay,
+            ConfirmKind::Delete,
+            ConfirmKind::Send,
+            ConfirmKind::Command,
+            ConfirmKind::Other,
+        ] {
+            assert!(!ask(k, true));
+        }
+    }
 }

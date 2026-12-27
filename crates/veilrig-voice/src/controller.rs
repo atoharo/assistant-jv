@@ -114,7 +114,7 @@ const ECHO_TAIL: Duration = Duration::from_millis(700);
 /// With the name required, recognition starts after this pause, before the person is surely done.
 const PAUSE_MS: u32 = 160;
 /// A request that reads complete is acted on after this much silence.
-const DONE_MS: u32 = 340;
+const DONE_MS: u32 = 440;
 /// "Open Chrome and ...": they are still thinking.
 const UNFINISHED_MS: u32 = 1_100;
 /// After a request was taken in a short breath, the rest of it begins within this time.
@@ -769,7 +769,7 @@ impl VoiceController {
                                                                     // "... to Ana, about the invoice": the rest of what is being done.
                                                         Called::No
                                                             if ctx.continues
-                                                                && live.is_some()
+                                                                && (live.is_some() || owner)
                                                                 && !ctx.playing
                                                                 && is_follow_up(&text) => text,
                                                         // The person himself: no name needed for a request, a question, or the

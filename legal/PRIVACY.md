@@ -53,7 +53,9 @@ Version 2026-12-27.
 - Who receives it: OpenAI. If the app opens a web address for you, that website receives what is in the address,
   such as the words of a search.
 - Why: to understand and do what you ask.
-- How long: here, while it is needed. For the copy at OpenAI, see "OpenAI" below.
+- How long: here, up to 20 minutes, so that the app understands a follow-up such as "now the other one"; the last
+  requests and their results are sent along with a new one. Quitting the app ends that. For the copy at OpenAI, see
+  "OpenAI" below.
 
 ### Pictures of your screen, and names of windows and buttons
 

@@ -318,7 +318,7 @@ fn settings_are_saved_when_they_change() {
     t.click("Settings");
     t.click("English");
     assert!(matches!(&t.got()[..], [Action::Save(s)] if s.language == "en"));
-    t.click("Blocked apps");
+    t.click("Control and safety");
     t.click("Remove GCash");
     assert!(matches!(&t.got()[..], [Action::Save(s)] if !s.blocked.iter().any(|b| b == "GCash")));
 }

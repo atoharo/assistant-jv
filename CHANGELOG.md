@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.4
+
+- Does the whole request: saying "I will open it" no longer counts as done, every part is checked before finishing,
+  and a last step that changed nothing is looked at again.
+- Remembers the last requests (20 minutes, in memory only), so "now the other one" is understood.
+- Acts sooner: ChatGPT is asked to think briefly, pauses between steps are shorter, and nothing is announced first.
+- A touch of the mouse no longer ends a task: it waits until you let go and goes on. Escape twice still stops it.
+- "Full control" (Settings, Control and safety): no questions before closing windows or unreadable buttons.
+
 ## 1.0.3
 
 - Updates install from inside the app: Settings, ChatGPT and updates, "Update to ...". The download is checked, the

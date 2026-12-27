@@ -122,6 +122,8 @@ struct Inner {
     state: Mutex<State>,
     /// First listed model, with the client id it was listed for.
     first_model: Mutex<Option<(String, String)>>,
+    /// Set once a model refused to be told how long to think.
+    own_pace: std::sync::atomic::AtomicBool,
 }
 
 struct State {
@@ -284,6 +286,7 @@ impl ChatGpt {
                 departures: 0,
             }),
             first_model: Mutex::new(None),
+            own_pace: Default::default(),
         })))
     }
 

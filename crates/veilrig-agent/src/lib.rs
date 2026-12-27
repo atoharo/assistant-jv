@@ -7,11 +7,13 @@
 
 mod coords;
 mod history;
+mod memory;
 mod sampler;
 mod session;
 
 pub use coords::Scale;
 pub use history::{StuckGuard, prune_images, push_user};
+pub use memory::Talk;
 pub use sampler::{Sample, Sampler};
 pub use session::{Session, SessionResult};
 
@@ -41,6 +43,10 @@ use veilrig_core::{Error, Result};
 
 /// Cursor drift (pixels) between our actions that we treat as the human grabbing the mouse.
 const TAKEOVER_PX: i32 = 40;
+/// The mouse counts as let go after this long without moving ...
+const MOUSE_LET_GO: std::time::Duration = std::time::Duration::from_millis(700);
+/// ... and as taken when it keeps moving for this long.
+const MOUSE_KEPT: std::time::Duration = std::time::Duration::from_secs(8);
 const MAX_CONSECUTIVE_FAILURES: u32 = 5;
 /// Zoomed-in screenshots are enlarged to at least this many pixels on their longest side.
 const CROP_MIN_SIDE: u32 = 640;
@@ -74,6 +80,7 @@ pub struct Agent {
     /// Keeps a recent frame ready while the user speaks (`agent.sampler`).
     sampler: Option<Sampler>,
     extra: Option<Arc<dyn ExtraTools>>,
+    talk: Option<Talk>,
 }
 
 impl Agent {
@@ -99,6 +106,7 @@ impl Agent {
             instant: Arc::new(std::sync::Mutex::new(InstantMemory::new())),
             sampler,
             extra: None,
+            talk: None,
         }
     }
 
@@ -140,6 +148,13 @@ impl Agent {
     /// Give the model tools beside the screen: connections, memory.
     pub fn with_extra_tools(mut self, tools: Arc<dyn ExtraTools>) -> Self {
         self.extra = Some(tools);
+        self
+    }
+
+    /// Remember what was asked and done, so that "and now the other one" is understood. Share one
+    /// [`Talk`] between agents that serve the same person.
+    pub fn with_talk(mut self, talk: Talk) -> Self {
+        self.talk = Some(talk);
         self
     }
 
@@ -202,6 +217,8 @@ impl Agent {
             a11y_on: false,
             sampler: self.sampler.clone(),
             extra: self.extra.clone(),
+            talk: self.talk.clone(),
+            did: vec![],
             extra_names: vec![],
             confirmer: self.confirmer.clone(),
             sample_ok: false,
@@ -282,6 +299,9 @@ struct Runner {
     sampler: Option<Sampler>,
     sample_ok: bool,
     extra: Option<Arc<dyn ExtraTools>>,
+    talk: Option<Talk>,
+    /// What was done in this session, in short.
+    did: Vec<String>,
     /// Names offered to the model in this session; only these can be called.
     extra_names: Vec<String>,
     confirmer: Arc<dyn Confirmer>,
@@ -330,6 +350,15 @@ impl Runner {
                 (SessionState::Failed, None, Some(e.to_string()))
             }
         };
+        if let Some(t) = &self.talk {
+            let end = match (state, &summary, &error) {
+                (SessionState::Finished, Some(s), _) => s.clone(),
+                (_, _, Some(e)) => format!("not finished: {e}"),
+                (_, Some(s), _) => format!("not finished: {s}"),
+                _ => "not finished".into(),
+            };
+            t.add(&self.task, &self.did, &end);
+        }
         let _ = self.executor.overlay().clear();
         // The answer stays in the top bar for a few seconds, after the clear that removed the
         // "working" status. Only a finished task has one (not a stop or an error).
@@ -378,6 +407,7 @@ impl Runner {
                 if let Some(x) = &self.extra {
                     x.person_said(&m);
                 }
+                self.did.push(format!("they added: {}", tail(&m, 200)));
                 self.pending.push(m);
                 // Saying something new to a paused task means: go on, with this.
                 self.paused = false;
@@ -605,6 +635,32 @@ impl Runner {
         }
     }
 
+    /// Until the pointer has been still for a moment. `Some(reason)`: stopped, or the person keeps
+    /// using the mouse and wants the computer for themselves.
+    async fn wait_for_the_mouse(&mut self) -> Option<String> {
+        let began = std::time::Instant::now();
+        let mut still_since = began;
+        let mut at = None;
+        while still_since.elapsed() < MOUSE_LET_GO {
+            if began.elapsed() > MOUSE_KEPT {
+                return Some("user took over the mouse".into());
+            }
+            if let Err(why) = self.interruptible_wait(60).await {
+                return Some(why);
+            }
+            let now = self
+                .blocking(|ex| ex.platform().cursor_position())
+                .await
+                .ok();
+            if now != at {
+                at = now;
+                still_since = std::time::Instant::now();
+            }
+        }
+        self.last_cursor = at;
+        None
+    }
+
     async fn run_tool(&mut self, id: String, name: String, input: serde_json::Value) -> ToolEnd {
         if self.extra_names.contains(&name)
             && let Some(extra) = self.extra.clone()
@@ -640,7 +696,19 @@ impl Runner {
             )
             && ((now.x - last.x).abs() > TAKEOVER_PX || (now.y - last.y).abs() > TAKEOVER_PX)
         {
-            return ToolEnd::Abort("user took over the mouse".into());
+            if !self.cfg.agent.resume_after_mouse {
+                return ToolEnd::Abort("user took over the mouse".into());
+            }
+            return match self.wait_for_the_mouse().await {
+                Some(why) => ToolEnd::Abort(why),
+                None => ToolEnd::Result(tool_result(
+                    &id,
+                    vec![ContentBlock::text(
+                        "not done: the user was moving the mouse. They have let go now. Look at the current screen and go on with the task.",
+                    )],
+                    true,
+                )),
+            };
         }
 
         self.shared.emit(Event::ActionStarted {
@@ -732,6 +800,11 @@ impl Runner {
         let result = result.map(|o| self.localize(&real_action, o));
         match result {
             Ok(outcome) => {
+                if outcome.ok
+                    && matches!(real_action, Action::Launch { .. } | Action::OpenUrl { .. })
+                {
+                    self.did.push(real_action.describe());
+                }
                 if real_action.is_mutating()
                     && let Ok(p) = self.blocking(|ex| ex.platform().cursor_position()).await
                 {
@@ -1015,14 +1088,18 @@ impl Runner {
                 .blocking(|ex| Ok(ex.platform().a11y_available()))
                 .await
                 .unwrap_or(false);
-        let mut first = vec![
+        let mut first = vec![];
+        if let Some(before) = self.talk.as_ref().and_then(Talk::told) {
+            first.push(ContentBlock::text(before));
+        }
+        first.extend([
             ContentBlock::text(self.task.clone()),
             ContentBlock::text(format!(
                 "The view is {}x{} pixels; the screenshot is {}x{}. Coordinates refer to the screenshot.{note}",
                 real.0, real.1, img.width, img.height
             )),
             ContentBlock::Image { image: img },
-        ];
+        ]);
         first.extend(self.controls_note().await);
         let mut history: Vec<Message> = vec![Message {
             role: veilrig_core::model::Role::User,
@@ -1105,6 +1182,11 @@ impl Runner {
         }
         let mut failures = 0u32;
         let mut stuck = StuckGuard::default();
+        let careful = self.cfg.agent.finish_what_was_asked;
+        // What was answered, when `done` comes later without a summary of its own.
+        let mut answer = String::new();
+        let mut asked_if_done = false;
+        let mut looked_before_done = false;
 
         for _turn in 0..self.max_steps {
             if let Some(r) = self.wait_while_paused().await {
@@ -1266,8 +1348,46 @@ impl Runner {
             }
             drop(stream);
 
+            if careful && !text.trim().is_empty() {
+                answer = text.trim().to_string();
+            }
             if let Some(summary) = finished {
-                return Ok(Outcome::Finished(summary));
+                let short = summary.trim();
+                let summary = if careful
+                    && (short.is_empty() || short.eq_ignore_ascii_case("done"))
+                    && !answer.is_empty()
+                {
+                    answer.clone()
+                } else {
+                    summary
+                };
+                // `done` right behind the last action was said before its effect could be seen.
+                let acted = uses.iter().any(
+                    |u| matches!(u, ContentBlock::ToolUse { name, .. } if changes_the_screen(name)),
+                );
+                if !(careful && acted && !looked_before_done) {
+                    return Ok(Outcome::Finished(summary));
+                }
+                looked_before_done = true;
+                let ex = self.executor.clone();
+                let max = self.cfg.agent.settle_max_ms;
+                let _ = tokio::task::spawn_blocking(move || ex.settle_adaptive(max)).await;
+                let before = self.last_frame.clone();
+                let (_, changed, _) = self.observe(None).await?;
+                if changed {
+                    return Ok(Outcome::Finished(summary));
+                }
+                self.last_frame = before;
+                results.pop();
+                if let Some(ContentBlock::ToolUse { id, .. }) = uses.last() {
+                    results.push(tool_result(
+                        id,
+                        vec![ContentBlock::text(
+                            "not yet: the screen did not change after your last action. Check whether it worked. If it did, call done again; if not, do it another way.",
+                        )],
+                        true,
+                    ));
+                }
             }
             let mut content = vec![];
             if !text.trim().is_empty() {
@@ -1284,6 +1404,16 @@ impl Runner {
                     push_user(&mut history, vec![ContentBlock::text("Continue.")]);
                     continue;
                 }
+                if careful && !asked_if_done && !summary.is_empty() {
+                    asked_if_done = true;
+                    push_user(
+                        &mut history,
+                        vec![ContentBlock::text(
+                            "(From the app, not the user.) Nothing happens on the computer unless you call a tool. If the user only wanted an answer and has it, or everything they asked for is done, call done with an empty summary and write nothing. Otherwise do it now, without announcing it.",
+                        )],
+                    );
+                    continue;
+                }
                 return Ok(Outcome::Finished(if summary.is_empty() {
                     "done".into()
                 } else {
@@ -1291,6 +1421,7 @@ impl Runner {
                 }));
             }
 
+            asked_if_done = false;
             // Every tool call needs a result; none may be left dangling.
             for u in &uses {
                 if let ContentBlock::ToolUse { id, .. } = u {
@@ -1369,6 +1500,14 @@ impl Runner {
             self.max_steps
         )))
     }
+}
+
+/// Tools whose effect can be seen on the screen.
+fn changes_the_screen(tool: &str) -> bool {
+    matches!(
+        tool,
+        "click" | "drag" | "key" | "type" | "press_control" | "set_text" | "open_url" | "launch"
+    )
 }
 
 /// Short human description of an action for the top bar.
@@ -1498,5 +1637,111 @@ mod pause_tests {
             .await
             .expect("still paused after a new message");
         assert_eq!(r.state, SessionState::Finished);
+    }
+
+    fn careful() -> Config {
+        let mut c = Config::default();
+        c.agent.finish_what_was_asked = true;
+        c.agent.settle_max_ms = 100;
+        c
+    }
+
+    fn turn(text: &str, calls: &[(&str, serde_json::Value)]) -> Turn {
+        Turn {
+            text: text.into(),
+            tool_calls: calls
+                .iter()
+                .map(|(n, i)| ScriptedCall {
+                    name: n.to_string(),
+                    input: i.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    fn actions(s: &Session) -> usize {
+        s.events()
+            .iter()
+            .filter(|e| matches!(e, Event::ActionFinished { .. }))
+            .count()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn saying_that_it_will_be_done_is_not_doing_it() {
+        let p = Arc::new(MockProvider::new(vec![
+            turn("I will press Return for you.", &[]),
+            turn("", &[("key", serde_json::json!({"keys": "a"}))]),
+            turn(
+                "",
+                &[("done", serde_json::json!({"summary": "Pressed it."}))],
+            ),
+        ]));
+        let a = Agent::new(Arc::new(MockPlatform::new(200, 100)), p.clone(), careful());
+        let s = a.start("please do the thing with the key", StartOptions::default());
+        let r = s.wait().await;
+        assert_eq!(r.summary.as_deref(), Some("Pressed it."));
+        assert_eq!(actions(&s), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_is_kept_when_nothing_is_left_to_do() {
+        let p = Arc::new(MockProvider::new(vec![
+            turn("Paris is the capital of France.", &[]),
+            turn("", &[("done", serde_json::json!({"summary": ""}))]),
+        ]));
+        let a = Agent::new(Arc::new(MockPlatform::new(200, 100)), p, careful());
+        let s = a.start("what is the capital of France?", StartOptions::default());
+        assert_eq!(
+            s.wait().await.summary.as_deref(),
+            Some("Paris is the capital of France.")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn done_with_the_last_action_is_checked_once_on_a_screen_that_did_not_change() {
+        let both = |s: &str| {
+            turn(
+                "",
+                &[
+                    ("key", serde_json::json!({"keys": "a"})),
+                    ("done", serde_json::json!({"summary": s})),
+                ],
+            )
+        };
+        let p = Arc::new(MockProvider::new(vec![both("first"), both("second")]));
+        let a = Agent::new(Arc::new(MockPlatform::new(200, 100)), p.clone(), careful());
+        let s = a.start("press the key for me now", StartOptions::default());
+        assert_eq!(s.wait().await.summary.as_deref(), Some("second"));
+        assert!(format!("{:?}", p.requests()[1].messages).contains("not yet"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_next_request_knows_the_one_before() {
+        let p = Arc::new(MockProvider::new(vec![
+            turn(
+                "",
+                &[("done", serde_json::json!({"summary": "The first is open."}))],
+            ),
+            turn("", &[("done", serde_json::json!({"summary": "ok"}))]),
+        ]));
+        let talk = Talk::default();
+        let agent = || {
+            Agent::new(Arc::new(MockPlatform::new(200, 100)), p.clone(), careful())
+                .with_talk(talk.clone())
+        };
+        agent()
+            .start("show me the first report", StartOptions::default())
+            .wait()
+            .await;
+        agent()
+            .start("and now the other one", StartOptions::default())
+            .wait()
+            .await;
+        let r = p.requests();
+        let seen = |i: usize| format!("{:?}", r[i].messages[0]);
+        assert!(!seen(0).contains("Earlier in this conversation"));
+        assert!(
+            seen(1).contains("show me the first report") && seen(1).contains("The first is open.")
+        );
     }
 }

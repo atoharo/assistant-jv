@@ -54,7 +54,7 @@ fn music(n: usize, amp: f32) -> Vec<f32> {
 
 type Room = (&'static str, Box<dyn Fn(usize) -> Vec<f32>>);
 
-/// How long after the last word a request is acted on (340 ms of silence noticed), in ms, and how
+/// How long after the last word a request is acted on (440 ms of silence noticed), in ms, and how
 /// often that already happened in the middle.
 fn noticed(detector: bool, background: &dyn Fn(usize) -> Vec<f32>) -> (Option<usize>, usize) {
     let said = voice("me3.wav");
@@ -77,7 +77,7 @@ fn noticed(detector: bool, background: &dyn Fn(usize) -> Vec<f32>) -> (Option<us
         let f: Vec<i16> = f.iter().map(|x| *x as i16).collect();
         let over = v.push(&f).iter().any(|e| matches!(e, VadEvent::End(_)));
         let now = v.silent_ms();
-        if over || (v.is_speaking() && was < 340 && now >= 340) {
+        if over || (v.is_speaking() && was < 440 && now >= 440) {
             // the soft end of the last word may already count as silence
             match (i * 320 + 3_200).checked_sub(end) {
                 Some(n) => return (Some(n.saturating_sub(3_200) / 16), early),

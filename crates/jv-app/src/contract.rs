@@ -119,6 +119,8 @@ pub struct Settings {
     pub model: String,
     /// Window titles the assistant must never see or use.
     pub blocked: Vec<String>,
+    /// Do not ask before closing windows and before buttons whose name cannot be read.
+    pub full_control: bool,
     /// Check GitHub for a new version at start.
     pub check_updates: bool,
     /// Where the small hologram sits; None = bottom right.
@@ -159,6 +161,7 @@ impl Default for Settings {
             ]
             .map(String::from)
             .to_vec(),
+            full_control: false,
             check_updates: true,
             small_pos: None,
         }
