@@ -1,18 +1,21 @@
-//! Settings. Changes are kept in a draft and saved as soon as the person lets go of a control.
+//! The options: what can be done right now, what is going on, and the settings. Changes are kept in a draft and saved as soon as the person lets go of a control.
 
 use super::docs::{Doc, Reader};
 use super::theme::*;
 use super::widgets::*;
+use super::window::Size;
 use super::{App, Dialog, Page, USAGE_URL, coloured, name_of, padded, setup, text};
 use crate::contract::*;
 use eframe::egui::{
-    self, Button, Checkbox, ComboBox, CornerRadius, FontId, Rect, RichText, ScrollArea, Slider,
-    Stroke, Ui, pos2, vec2,
+    self, Button, Checkbox, ComboBox, CornerRadius, FontId, Rect, RichText, ScrollArea, Sense,
+    Slider, Stroke, Ui, pos2, vec2,
 };
 use std::ops::RangeInclusive;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
+    /// Today, what it is doing and what it said last.
+    Now,
     You,
     Screen,
     Safety,
@@ -23,7 +26,8 @@ pub enum Section {
     About,
 }
 
-const SECTIONS: [(Section, &str); 8] = [
+const SECTIONS: [(Section, &str); 9] = [
+    (Section::Now, "Right now"),
     (Section::You, "Names and voice"),
     (Section::Screen, "Window and start"),
     (Section::Safety, "Control and safety"),
@@ -107,10 +111,11 @@ impl App {
         let inner = padded(rect);
         let mut bar = inner;
         bar.set_height(44.0);
-        if self.back_bar(ui, bar, "Settings") {
+        if self.back_bar(ui, bar, "Options") {
             self.leave_settings();
             return;
         }
+        self.controls(ui, bar);
         let mut body = inner;
         body.min.y = bar.max.y + 16.0;
         let mut menu = body;
@@ -148,6 +153,7 @@ impl App {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width() - 14.0);
                         match now {
+                            Section::Now => self.now(ui),
                             Section::You => self.you(ui),
                             Section::Screen => self.window_and_start(ui),
                             Section::Safety => {
@@ -166,6 +172,148 @@ impl App {
         // Not while a slider moves or a name is being typed.
         if !ui.ctx().egui_is_using_pointer() && !ui.ctx().text_edit_focused() {
             self.save_edits();
+        }
+    }
+
+    /// What can be done at any time, on the right of the bar.
+    fn controls(&mut self, ui: &mut Ui, bar: Rect) {
+        let muted = self.view.muted;
+        let (mute, mute_name) = if muted {
+            ("Unmute", "Unmute microphone")
+        } else {
+            ("Mute", "Mute microphone")
+        };
+        let items = [
+            (mute, mute_name),
+            ("Stop", "Stop"),
+            ("Make small", "Make small"),
+            ("Type instead", "Type instead"),
+            ("Quit", "Quit"),
+        ];
+        let gap = 8.0;
+        let wide = items
+            .iter()
+            .map(|(t, _)| button_width(ui, t, Look::Ghost) + 1.0 + gap)
+            .sum::<f32>()
+            - gap;
+        let mut x = bar.max.x - wide;
+        let mut hit = None;
+        for (i, (t, name)) in items.into_iter().enumerate() {
+            let w = button_width(ui, t, Look::Ghost) + 1.0;
+            let r = Rect::from_min_size(pos2(x, bar.min.y), vec2(w, 44.0));
+            x += w + gap;
+            if at(ui, r, ("control", i), |ui| {
+                button_as(ui, t, Some(name), Look::Ghost, true)
+            })
+            .clicked()
+            {
+                hit = Some(i);
+            }
+        }
+        match hit {
+            Some(0) => self.act(Action::Mute(!muted)),
+            Some(1) => self.act(Action::Stop),
+            Some(2) => {
+                self.leave_settings();
+                self.window.go(Size::Small);
+            }
+            Some(3) => {
+                self.leave_settings();
+                self.type_instead(ui.ctx());
+            }
+            Some(_) => {
+                self.save_edits();
+                self.quit(ui.ctx());
+            }
+            None => {}
+        }
+    }
+
+    /// The day, the task, and the last answer for when it was not heard.
+    fn now(&mut self, ui: &mut Ui) {
+        if ui.available_width() > 520.0 {
+            ui.columns(2, |c| {
+                self.today(&mut c[0]);
+                self.doing(&mut c[1]);
+            });
+        } else {
+            self.today(ui);
+            ui.add_space(18.0);
+            self.doing(ui);
+        }
+        let line = text::clean(&self.view.line, 600);
+        let sub = text::clean(&self.view.sub, 4000);
+        if line.is_empty() && sub.is_empty() {
+            return;
+        }
+        ui.add_space(18.0);
+        title(ui, "What I said last");
+        ui.style_mut().interaction.selectable_labels = true;
+        for (t, size, c) in [(&line, 20.0, WHITE), (&sub, BODY, SOFT)] {
+            if t.is_empty() {
+                continue;
+            }
+            let l = ui.label(RichText::new(t).size(size).color(c));
+            ui.ctx()
+                .accesskit_node_builder(l.id, |n| n.set_live(egui::accesskit::Live::Polite));
+        }
+    }
+
+    fn today(&mut self, ui: &mut Ui) {
+        title(ui, "Today");
+        if self.view.today.is_empty() {
+            if self.view.connections.iter().any(|c| c.connected) {
+                ui.label("Nothing planned. The day is yours.");
+                return;
+            }
+            let hint = "Connect an app you use, such as your calendar or task list.";
+            row(ui, "Your calls and tasks can be here", hint, 170.0, |ui| {
+                if button(ui, "Connect an app", Look::Ghost).clicked() {
+                    self.page = Page::Settings(Section::Connections);
+                }
+            });
+            return;
+        }
+        for t in &self.view.today {
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui(vec2(100.0, 0.0), |ui| {
+                    ui.set_width(100.0);
+                    let when = RichText::new(text::clean(&t.when, 14));
+                    let c = if t.urgent { WARN } else { ACCENT };
+                    ui.label(when.font(FontId::new(BODY, semibold())).color(c));
+                });
+                let c = if t.urgent { WHITE } else { TEXT };
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(text::clean(&t.what, 160)).color(c));
+                });
+            });
+        }
+    }
+
+    fn doing(&mut self, ui: &mut Ui) {
+        let head = text::clean(&self.view.side_title, 60);
+        title(ui, if head.is_empty() { "Ready" } else { &head });
+        for s in &self.view.side {
+            ui.horizontal_top(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(18.0, 24.0), Sense::hover());
+                mark(ui, r.center(), s.state);
+                let c = match s.state {
+                    StepState::Waiting => MUTED,
+                    StepState::Failed => BAD,
+                    _ => WHITE,
+                };
+                let words = text::clean(&s.text, 160);
+                let state = match s.state {
+                    StepState::Waiting => "not started",
+                    StepState::Now => "now",
+                    StepState::Done => "done",
+                    StepState::Failed => "failed",
+                };
+                ui.vertical(|ui| {
+                    let l = ui.label(RichText::new(&words).color(c));
+                    name_it(&l, &format!("{words}, {state}"));
+                });
+            });
         }
     }
 
@@ -711,6 +859,11 @@ impl App {
             });
         }
 
+        if !self.view.pace.is_empty() {
+            title(ui, "Speed");
+            ui.label(text::clean(&self.view.pace, 300));
+            ui.add_space(10.0);
+        }
         title(ui, "Updates");
         tick(
             ui,

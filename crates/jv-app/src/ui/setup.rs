@@ -127,7 +127,7 @@ const KEY_POINTS: [(&str, &str); 7] = [
     (
         "Your data stays with you.",
         "What I remember and what I did are files on this computer. The makers of this app do not \
-         receive them, and there is no tracking. You can delete everything in Settings.",
+         receive them, and there is no tracking. You can delete everything in Options.",
     ),
     (
         "Use it fairly.",
@@ -189,7 +189,7 @@ impl App {
             _ => Mode::Idle,
         };
         self.holo
-            .paint(ui.painter(), holo, mode, 0.0, now, self.still);
+            .paint(ui.painter(), holo, None, mode, 0.0, now, self.still);
         picture(ui, holo, "Hologram");
         at(ui, form, "setup-form", |ui| {
             card(ui, |ui| {
@@ -238,7 +238,7 @@ impl App {
                 }
                 small(
                     ui,
-                    "Say my name to wake me. You can change both names in Settings.",
+                    "Say my name to wake me. You can change both names in Options.",
                 );
             },
             |ui| go = button(ui, "Continue", Look::Main).clicked(),
@@ -603,7 +603,7 @@ impl App {
                     ui.label(coloured(t, BODY, WARN));
                 } else if v.speech != Download::Ready {
                     ui.label(coloured(
-                        "You can type until you download my voice, in Settings.",
+                        "You can type until you download my voice, in Options.",
                         BODY,
                         WARN,
                     ));

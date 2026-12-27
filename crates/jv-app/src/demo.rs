@@ -452,14 +452,30 @@ impl Backend for Demo {
                 v.problem = None;
                 v.usage_limit = false;
             }
-            Action::LaterUpdate => v.update_due = false,
+            Action::LaterUpdate => {
+                v.update_due = false;
+                v.updating = Updating::No;
+            }
+            Action::CheckUpdate => {
+                v.update = Some("9.9.9".into());
+                v.update_due = true;
+            }
+            // It only looks like an update, and does not work, to show that too.
+            Action::InstallUpdate => {
+                for i in 0..=50u64 {
+                    s.after(i * 80, move |v| {
+                        v.updating = if i < 50 {
+                            Updating::Downloading(i as f32 / 50.0)
+                        } else {
+                            Updating::Failed(
+                                "This is only a demo, so nothing was installed.".into(),
+                            )
+                        };
+                    });
+                }
+            }
             // The demo opens nothing outside itself.
-            Action::OpenUrl(_)
-            | Action::OpenUpdate
-            | Action::CheckUpdate
-            | Action::Restart
-            | Action::InstallUpdate
-            | Action::Quit => {}
+            Action::OpenUrl(_) | Action::OpenUpdate | Action::Restart | Action::Quit => {}
         }
     }
 

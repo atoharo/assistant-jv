@@ -1,11 +1,11 @@
-//! The small hologram that floats over other apps. No text: he says what he is doing. The two
-//! exceptions are the right-click menu and a question that needs a yes or a no.
+//! The small hologram that floats over other apps. No text: he says what he is doing. The
+//! exceptions are the right-click menu, a question that needs a yes or a no, and an update.
 
 use super::theme::*;
 use super::widgets::*;
 use super::window::{Drag, Size};
-use super::{App, Page, geom, name_of, settings::Section, status_word, text};
-use crate::contract::{Action, Question};
+use super::{App, Page, geom, name_of, settings::Section, status_word, text, update};
+use crate::contract::{Action, Question, Updating};
 use eframe::egui::{
     self, Align, Button, Color32, CornerRadius, Frame, Layout, Margin, Mesh, Painter, Rect,
     RichText, ScrollArea, Sense, Shape, Stroke, Ui, Vec2, pos2, vec2,
@@ -14,16 +14,18 @@ use eframe::egui::{
 const MENU_W: f32 = 230.0;
 const MENU_ROW: f32 = 38.0;
 const ASK_W: f32 = 320.0;
+const UPDATE_W: f32 = 320.0;
 const PAD: f32 = 16.0;
 
-/// The dark disc that keeps the light visible over a white page.
+/// The dark glass coin that keeps the light visible over a white page.
 fn disc(p: &Painter, r: Rect) {
     let c = r.center();
     let mut m = Mesh::default();
     const N: u32 = 64;
+    const STOPS: [(f32, f32); 3] = [(0.6, 0.93), (0.93, 0.86), (1.0, 0.0)];
     let ink = |a: f32| rgba(2, 18, 34, a);
-    m.colored_vertex(c, ink(0.96));
-    for (at, a) in [(0.58, 0.88), (0.8, 0.5), (1.0, 0.0)] {
+    m.colored_vertex(c, ink(0.95));
+    for (at, a) in STOPS {
         for i in 0..N {
             let v = Vec2::angled(i as f32 / N as f32 * std::f32::consts::TAU);
             m.colored_vertex(c + v * r.width() / 2.0 * at, ink(a));
@@ -32,7 +34,7 @@ fn disc(p: &Painter, r: Rect) {
     for i in 0..N {
         let j = (i + 1) % N;
         m.add_triangle(0, 1 + i, 1 + j);
-        for k in 0..2 {
+        for k in 0..STOPS.len() as u32 - 1 {
             let (a, b) = (1 + k * N, 1 + (k + 1) * N);
             m.add_triangle(a + i, b + i, b + j);
             m.add_triangle(a + i, b + j, a + j);
@@ -45,10 +47,15 @@ impl App {
     pub(super) fn small_window(&mut self, ui: &mut Ui) {
         let full = ui.max_rect();
         let question = self.view.question.clone();
+        // Not over the apps that are being used right now.
+        let update = self.view.update_due
+            && question.is_none()
+            && (!self.view.running || self.view.updating != Updating::No);
         let ask_h = question.as_ref().map(|q| ask_height(ui, q));
         let panel = match ask_h {
             Some(h) => Some(vec2(ASK_W, h)),
             None if self.window.menu => Some(vec2(MENU_W, MENU_ROW * 5.0 + 16.0)),
+            None if update => Some(update::size(ui, &self.view, UPDATE_W)),
             None => None,
         };
         if self.window.panel != panel {
@@ -70,6 +77,7 @@ impl App {
             match question {
                 Some(q) => self.small_question(ui, r, &q),
                 None if self.window.menu => self.small_menu(ui, r),
+                None if update => self.update_card(ui, r),
                 None => {}
             }
         }
@@ -84,6 +92,7 @@ impl App {
         self.orb.paint(
             ui.painter(),
             r,
+            None,
             self.view.mode,
             self.view.level,
             now,
@@ -142,7 +151,7 @@ impl App {
         Self::surface(ui, r, Margin::same(8), |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.spacing_mut().button_padding.y = 0.0;
-            for (i, t) in ["Open", mute, "Stop", "Settings", "Quit"]
+            for (i, t) in ["Open", mute, "Stop", "Options", "Quit"]
                 .into_iter()
                 .enumerate()
             {
@@ -174,7 +183,7 @@ impl App {
             1 => self.act(Action::Mute(!muted)),
             2 => self.act(Action::Stop),
             3 => {
-                self.page = Page::Settings(Section::You);
+                self.page = Page::Settings(Section::Now);
                 self.window.go(Size::Large);
             }
             _ => self.quit(ui.ctx()),

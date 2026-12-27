@@ -3,7 +3,7 @@
 
 use super::theme::*;
 use eframe::egui::{
-    self, Align, Align2, Button, CornerRadius, FontId, Frame, Layout, Margin, Pos2, Rect, Response,
+    self, Align, Button, CornerRadius, FontId, Frame, Layout, Margin, Pos2, Rect, Response,
     RichText, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2, vec2,
 };
 
@@ -187,6 +187,13 @@ pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
         .inner
 }
 
+/// The dark plate behind words that lie over the hologram's light.
+pub fn surface(ui: &Ui, r: Rect, edge: egui::Color32) {
+    let fill = rgba(2, 20, 38, 0.92);
+    let line = Stroke::new(1.0, edge);
+    ui.painter().rect(r, 20.0, fill, line, StrokeKind::Inside);
+}
+
 /// A setting: name and explanation on the left, its control on the right (or below, when
 /// there is no room).
 pub fn row<R>(ui: &mut Ui, name: &str, hint: &str, wide: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
@@ -335,8 +342,4 @@ pub fn progress(ui: &mut Ui, part: f32, name: &str) {
         i.value = Some((part * 100.0) as f64);
         i
     });
-}
-
-pub fn centred_text(ui: &Ui, mid: Pos2, text: &str, font: FontId, c: egui::Color32) {
-    ui.painter().text(mid, Align2::CENTER_CENTER, text, font, c);
 }
