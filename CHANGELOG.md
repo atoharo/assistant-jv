@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.6
+
+- Talk over him: he stops, listens, and adds what you said to what he is doing. If it was only a noise, he goes on.
+- Faster: the connection to ChatGPT stays open, plain questions go without a picture of the screen, and there is less
+  waiting between steps.
+- A clean main screen: the hologram and one button. Its light shows whether he listens, thinks, works or speaks.
+- A pointer of his own shows where he goes and what he clicks.
+- A new version shows itself in a pop-up. He looks for one at the start and every half hour (can be switched off).
+- A dry sense of humour, and only a greeting when no calendar or task list is connected.
+
 ## 1.0.5
 
 - Permissions on a Mac after an update: "Allow" now clears the entry of the version before, which looked switched on
