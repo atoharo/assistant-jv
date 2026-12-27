@@ -2,7 +2,7 @@
 //! `store: false` and `stream: true`, the whole history every time, tools inside a namespace.
 
 use crate::problem::{AuthError, Problem};
-use crate::{ChatGpt, classify, error_code, guard};
+use crate::{ChatGpt, Wish, classify, error_code, guard};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt;
@@ -19,6 +19,76 @@ use veilrig_core::sse::SseParser;
 const NAMESPACE: &str = "assistant";
 /// Turns whose reasoning is remembered.
 const MAX_TURNS: usize = 300;
+
+/// After an answer is complete, its last bytes are awaited this long, so that the connection can be
+/// used again.
+const LAST_BYTES: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// What a model is asked for so that it answers sooner. Not every model or plan takes it: what was
+/// refused is remembered here and not asked for again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Wishes {
+    /// How much to think when somebody is only talking, and when there is work to do.
+    talking: Option<&'static str>,
+    working: Option<&'static str>,
+    /// Ask for short answers.
+    short: bool,
+}
+
+impl Default for Wishes {
+    fn default() -> Self {
+        Self {
+            talking: Some("none"),
+            working: Some("low"),
+            short: true,
+        }
+    }
+}
+
+impl Wishes {
+    const NOTHING: Self = Self {
+        talking: None,
+        working: None,
+        short: false,
+    };
+
+    /// What the list of models says about one, where it says something.
+    pub fn listed(model: &Value) -> Self {
+        let mut w = Self::default();
+        if let Some(levels) = model["supported_reasoning_levels"].as_array() {
+            let has = |l: &&str| levels.iter().any(|x| x["effort"] == **l || *x == **l);
+            w.talking = ["none", "minimal", "low"].into_iter().find(|l| has(l));
+            w.working = ["low"].into_iter().find(|l| has(l));
+        }
+        w.short = model["support_verbosity"] != false;
+        w
+    }
+
+    fn effort(&self, req: &ModelRequest) -> Option<&'static str> {
+        if req.quick {
+            self.talking
+        } else {
+            self.working
+        }
+    }
+
+    /// After a refusal: what is left to ask for. An unknown reason ends all wishes at once, so that
+    /// nobody waits for one attempt after another.
+    fn without(self, refused: Option<Wish>, req: &ModelRequest) -> Self {
+        let mut w = self;
+        match refused {
+            Some(Wish::Verbosity) if self.short => w.short = false,
+            Some(Wish::Effort) if req.quick && self.talking != self.working => {
+                w.talking = self.working
+            }
+            Some(Wish::Effort) if self.effort(req).is_some() => {
+                (w.talking, w.working) = (None, None)
+            }
+            _ => w = Self::NOTHING,
+        }
+        w
+    }
+}
 
 /// One finished model turn exactly as it was sent to us. With `store: false` OpenAI keeps
 /// nothing, so the (encrypted) reasoning behind a tool call has to be sent back with it.
@@ -203,13 +273,16 @@ fn pair_up(items: Vec<Value>) -> Vec<Value> {
     out
 }
 
-/// `temperature` and `max_tokens` are left out on purpose: plan use refuses both.
-/// `brief`: think only a little before acting. A person is waiting, and every step on the screen is
+/// `temperature`, `max_tokens` and `service_tier` are left out on purpose: plan use refuses them.
+/// `wishes`: think only a little and be brief. A person is waiting, and every step on the screen is
 /// checked with the next picture anyway.
-fn build_body(model: &str, req: &ModelRequest, input: &[Value], brief: bool) -> Value {
+fn build_body(model: &str, req: &ModelRequest, input: &[Value], wishes: Wishes) -> Value {
     let mut body = json!({"model": model, "store": false, "stream": true, "input": input});
-    if brief {
-        body["reasoning"] = json!({"effort": "low"});
+    if let Some(effort) = wishes.effort(req) {
+        body["reasoning"] = json!({"effort": effort});
+    }
+    if wishes.short {
+        body["text"] = json!({"verbosity": "low"});
     }
     if let Some(s) = req.system.as_deref().filter(|s| !s.is_empty()) {
         body["instructions"] = json!(s);
@@ -252,6 +325,10 @@ impl ModelProvider for Provider {
             .unwrap_or("default")
     }
 
+    async fn warm(&self) {
+        self.gpt.warm(self.model.is_none()).await
+    }
+
     async fn stream(&self, req: ModelRequest) -> veilrig_core::Result<ChunkStream> {
         let model = match &self.model {
             Some(m) => m.clone(),
@@ -263,7 +340,9 @@ impl ModelProvider for Provider {
         };
         let owner = format!("{} {model}", self.gpt.client_id());
         let mut apart = self.pictures_apart.load(Ordering::Relaxed);
-        let mut brief = !self.gpt.0.own_pace.load(Ordering::Relaxed);
+        let known = guard(&self.gpt.0.wishes).get(&owner).copied();
+        let known = known.unwrap_or_default();
+        let mut wishes = known;
         let (mut tried_apart, mut forgot) = (false, false);
         let resp = loop {
             let input = convert(&req.messages, &guard(&self.turns), &owner, apart);
@@ -271,7 +350,7 @@ impl ModelProvider for Provider {
                 &model,
                 &req,
                 &input.items,
-                brief,
+                wishes,
             ))?);
             let f = match self.gpt.call("/responses", Some(body)).await {
                 Ok(r) => break r,
@@ -282,14 +361,14 @@ impl ModelProvider for Provider {
                 forgot = true;
                 guard(&self.turns).retain(|t| t.owner != owner);
             } else if f.status == 400
-                && brief
-                && !(input.pictures_in_output && !tried_apart)
+                && wishes != Wishes::NOTHING
+                && (f.unwanted.is_some() || !input.pictures_in_output || tried_apart)
                 && !matches!(
                     f.code.as_str(),
                     "context_length_exceeded" | "model_not_found"
                 )
             {
-                brief = false;
+                wishes = wishes.without(f.unwanted, &req);
             } else if f.status == 400
                 && !matches!(
                     f.code.as_str(),
@@ -308,8 +387,8 @@ impl ModelProvider for Provider {
                 return Err(f.error.into());
             }
         };
-        if !brief {
-            self.gpt.0.own_pace.store(true, Ordering::Relaxed);
+        if wishes != known {
+            guard(&self.gpt.0.wishes).insert(owner.clone(), wishes);
         }
         if tried_apart {
             self.pictures_apart.store(true, Ordering::Relaxed);
@@ -369,7 +448,13 @@ async fn read_stream(resp: reqwest::Response, tx: Sender, owner: String, turns: 
             break Err(Problem::Offline.into());
         }
     };
+    let complete = end.is_ok();
     let _ = tx.send(end);
+    if complete {
+        // Hanging up here would cost the next request a new connection.
+        let rest = async { while let Some(Ok(_)) = bytes.next().await {} };
+        let _ = tokio::time::timeout(LAST_BYTES, rest).await;
+    }
 }
 
 struct Reader {

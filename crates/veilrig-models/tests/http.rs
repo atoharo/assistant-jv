@@ -14,6 +14,7 @@ fn req() -> ModelRequest {
         tools: action_tools(),
         max_tokens: 256,
         temperature: None,
+        quick: false,
     }
 }
 

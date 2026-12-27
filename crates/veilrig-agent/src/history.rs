@@ -25,6 +25,36 @@ pub fn prune_images(history: &mut [Message], keep: usize) {
     }
 }
 
+/// Like [`prune_images`], for a conversation whose whole-screen pictures measure `view`: `keep` of
+/// those stay. A zoomed-in part does not count as one, because clicks are aimed with the whole
+/// picture; the newest part stays while it is newer than that picture.
+pub fn prune_screens(history: &mut [Message], keep: usize, view: (u32, u32)) {
+    fn walk(blocks: &mut [ContentBlock], n: &mut (usize, usize), keep: usize, view: (u32, u32)) {
+        for b in blocks.iter_mut().rev() {
+            match b {
+                ContentBlock::Image { image } => {
+                    let stays = if (image.width, image.height) == view {
+                        n.0 += 1;
+                        n.0 <= keep
+                    } else {
+                        n.1 += 1;
+                        n.0 == 0 && n.1 == 1
+                    };
+                    if !stays {
+                        *b = ContentBlock::text("[older screenshot omitted]");
+                    }
+                }
+                ContentBlock::ToolResult { content, .. } => walk(content, n, keep, view),
+                _ => {}
+            }
+        }
+    }
+    let mut n = (0, 0);
+    for m in history.iter_mut().rev() {
+        walk(&mut m.content, &mut n, keep, view);
+    }
+}
+
 /// Notices when the model repeats the same action and the screen does not change, which is a
 /// loop it will not get out of by itself.
 #[derive(Debug, Default)]
@@ -132,6 +162,46 @@ mod tests {
         }
         assert!(matches!(h[1].content[1], ContentBlock::Image { .. }));
         assert!(matches!(h[2].content[0], ContentBlock::Image { .. }));
+    }
+
+    #[test]
+    fn a_zoomed_part_does_not_push_out_the_whole_picture() {
+        let sized = |tag: &str, width| ContentBlock::Image {
+            image: EncodedImage {
+                mime: "image/jpeg".into(),
+                data: tag.into(),
+                width,
+                height: 10,
+            },
+        };
+        let said = |b| Message {
+            role: Role::User,
+            content: vec![b],
+        };
+        let left = |h: &[Message]| {
+            let mut out = String::new();
+            for m in h {
+                if let ContentBlock::Image { image } = &m.content[0] {
+                    out.push_str(&image.data);
+                }
+            }
+            out
+        };
+        // a, b, c: whole; x, y, z: parts.
+        let mut h: Vec<_> = [("a", 100), ("x", 7), ("b", 100), ("y", 7), ("z", 9)]
+            .map(|(t, w)| said(sized(t, w)))
+            .into();
+        prune_screens(&mut h, 1, (100, 10));
+        assert_eq!(left(&h), "bz");
+        // The next picture replaces them all.
+        h.push(said(sized("c", 100)));
+        prune_screens(&mut h, 1, (100, 10));
+        assert_eq!(left(&h), "c");
+        // What was left out stays the same text, so the beginning of the request does not change.
+        assert_eq!(
+            h[0].content[0],
+            ContentBlock::text("[older screenshot omitted]")
+        );
     }
 
     #[test]

@@ -26,6 +26,12 @@ use veilrig_core::model::ModelProvider;
 
 /// Renew an access token this many seconds before it ends.
 const EARLY: u64 = 90;
+/// When there is time, renew it this many seconds before, so that nobody has to wait for it.
+const EARLY_WHEN_IDLE: u64 = 300;
+/// A connection that was not used for longer than this is not trusted any more.
+const KEEP_OPEN: Duration = Duration::from_secs(300);
+/// The connection is not looked after more often than this.
+const WARM_AGAIN: Duration = Duration::from_secs(30);
 /// Tries after the first one when OpenAI is briefly unavailable.
 const RETRIES: u32 = 3;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -116,14 +122,29 @@ pub struct ChatGpt(Arc<Inner>);
 struct Inner {
     dir: PathBuf,
     ep: Endpoints,
-    http: reqwest::Client,
+    line: Mutex<Line>,
     /// Held while tokens are being renewed or replaced, so that happens one at a time.
     gate: tokio::sync::Mutex<()>,
     state: Mutex<State>,
     /// First listed model, with the client id it was listed for.
     first_model: Mutex<Option<(String, String)>>,
-    /// Set once a model refused to be told how long to think.
-    own_pace: std::sync::atomic::AtomicBool,
+    /// What each model takes, by client id and model: see [`provider::Wishes`].
+    wishes: Mutex<HashMap<String, provider::Wishes>>,
+}
+
+/// The connections to OpenAI, kept open between requests.
+struct Line {
+    http: reqwest::Client,
+    /// The last sign of life. By the clock on the wall: other clocks stand still while the computer
+    /// sleeps, and after that the old connection is dead.
+    used: Option<SystemTime>,
+    /// When somebody last looked after it.
+    warmed: Option<SystemTime>,
+}
+
+/// Longer ago than `age`, or the clock was changed.
+fn older(at: Option<SystemTime>, age: Duration) -> bool {
+    at.is_none_or(|t| t.elapsed().is_ok_and(|d| d > age) || t > SystemTime::now())
 }
 
 struct State {
@@ -177,6 +198,37 @@ struct Failure {
     error: AuthError,
     status: u16,
     code: String,
+    /// The part of the request that was not wanted, if the server named one we know.
+    unwanted: Option<Wish>,
+}
+
+/// Parts of a request that only make it faster. A model or plan may refuse them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Wish {
+    Effort,
+    Verbosity,
+}
+
+impl Wish {
+    /// From the field that an error is about, or else from its message. Neither is kept.
+    fn named(v: &Value) -> Option<Self> {
+        let e = &v["error"];
+        if let Some(field) = e["param"].as_str() {
+            return match field.split('.').next() {
+                Some("reasoning") => Some(Self::Effort),
+                Some("text") => Some(Self::Verbosity),
+                _ => None,
+            };
+        }
+        let told = e["message"].as_str().or(v["detail"].as_str())?;
+        if told.contains("reasoning.effort") {
+            Some(Self::Effort)
+        } else if told.contains("verbosity") {
+            Some(Self::Verbosity)
+        } else {
+            None
+        }
+    }
 }
 
 impl From<AuthError> for Failure {
@@ -185,6 +237,7 @@ impl From<AuthError> for Failure {
             error,
             status: 0,
             code: String::new(),
+            unwanted: None,
         }
     }
 }
@@ -266,18 +319,13 @@ impl ChatGpt {
             tracing::warn!("the saved ChatGPT sign-in is damaged; signing in again will fix it");
             Saved::default()
         });
-        let mut http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            // The longest silence allowed while an answer is streaming.
-            .read_timeout(Duration::from_secs(300))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(concat!("assistant-jv/", env!("CARGO_PKG_VERSION")));
-        if ep.api.starts_with("http://127.0.0.1") {
-            http = http.no_proxy();
-        }
         Ok(Self(Arc::new(Inner {
             dir,
-            http: http.build()?,
+            line: Mutex::new(Line {
+                http: new_client(&ep)?,
+                used: None,
+                warmed: None,
+            }),
             ep,
             gate: Default::default(),
             state: Mutex::new(State {
@@ -286,7 +334,7 @@ impl ChatGpt {
                 departures: 0,
             }),
             first_model: Mutex::new(None),
-            own_pace: Default::default(),
+            wishes: Default::default(),
         })))
     }
 
@@ -528,8 +576,7 @@ impl ChatGpt {
             }) = self.discover().await
             {
                 let sent = self
-                    .0
-                    .http
+                    .http()
                     .post(url)
                     .timeout(AUTH_TIMEOUT)
                     .form(&[
@@ -553,21 +600,30 @@ impl ChatGpt {
 
     /// The models this account may use, in OpenAI's order.
     pub async fn models(&self) -> Result<Vec<ModelInfo>, AuthError> {
+        let client = self.client_id();
         let resp = self.call("/models", None).await.map_err(|f| f.error)?;
         let v: Value = resp
             .json()
             .await
             .map_err(|_| AuthError::from(Problem::Offline))?;
         let listed = v["models"].as_array().ok_or(Problem::Other)?;
-        Ok(listed
+        let models: Vec<ModelInfo> = listed
             .iter()
             .filter(|m| m["visibility"] == "list")
             .filter_map(|m| {
                 let slug = m["slug"].as_str()?.to_string();
                 let name = m["display_name"].as_str().unwrap_or(&slug).to_string();
+                guard(&self.0.wishes)
+                    .entry(format!("{client} {slug}"))
+                    .or_insert_with(|| provider::Wishes::listed(m));
                 Some(ModelInfo { slug, name })
             })
-            .collect())
+            .collect();
+        // The first request does not have to ask again.
+        if let Some(first) = models.first() {
+            *guard(&self.0.first_model) = Some((client, first.slug.clone()));
+        }
+        Ok(models)
     }
 
     /// A model provider on the person's plan. `None` uses the first listed model.
@@ -580,18 +636,83 @@ impl ChatGpt {
         state.saved.client_id.clone().unwrap_or_default()
     }
 
-    async fn first_model(&self) -> Result<String, AuthError> {
+    fn first_model_known(&self) -> Option<String> {
         let client = self.client_id();
-        if let Some((c, slug)) = &*guard(&self.0.first_model)
-            && *c == client
-        {
-            return Ok(slug.clone());
+        let known = guard(&self.0.first_model);
+        known
+            .as_ref()
+            .filter(|(c, _)| *c == client)
+            .map(|(_, slug)| slug.clone())
+    }
+
+    async fn first_model(&self) -> Result<String, AuthError> {
+        if let Some(slug) = self.first_model_known() {
+            return Ok(slug);
         }
         let first = self.models().await?.into_iter().next().ok_or_else(|| {
             AuthError::other("Your ChatGPT account has no model that Assistant JV can use.")
         })?;
-        *guard(&self.0.first_model) = Some((client, first.slug.clone()));
         Ok(first.slug)
+    }
+
+    // ---- the connection ----
+
+    /// The client to send with. After a long pause, or a night in which the computer slept, it is a
+    /// new one: a request on a dead connection would hang.
+    fn http(&self) -> reqwest::Client {
+        let mut line = guard(&self.0.line);
+        if line.used.is_some() && older(line.used, KEEP_OPEN) {
+            self.new_line(&mut line);
+        }
+        line.http.clone()
+    }
+
+    fn new_line(&self, line: &mut Line) {
+        if let Ok(c) = new_client(&self.0.ep) {
+            line.http = c;
+        }
+        line.used = None;
+    }
+
+    /// Somebody may be about to ask something: open the connection, and renew an access token that
+    /// ends soon. Nothing about the person is sent for that, except to renew the token. Without a
+    /// sign-in nothing happens at all.
+    pub(crate) async fn warm(&self, wants_model: bool) {
+        let Ok(token) = self.usable(None, EARLY_WHEN_IDLE) else {
+            return;
+        };
+        {
+            let mut line = guard(&self.0.line);
+            if !older(line.warmed, WARM_AGAIN) || !older(line.used, WARM_AGAIN) {
+                return;
+            }
+            line.warmed = Some(SystemTime::now());
+        }
+        let connect = async {
+            // The list of models is needed before the first request: that opens the connection too.
+            if wants_model && self.first_model_known().is_none() {
+                let _ = self.first_model().await;
+                return;
+            }
+            // No token and no body. The answer does not matter, only that there is one.
+            let sent = self
+                .http()
+                .head(format!("{}/models", self.0.ep.api))
+                .timeout(Duration::from_secs(4))
+                .send()
+                .await;
+            let mut line = guard(&self.0.line);
+            match sent {
+                Ok(_) => line.used = Some(SystemTime::now()),
+                Err(_) => self.new_line(&mut line),
+            }
+        };
+        let renew = async {
+            if token.is_none() {
+                let _ = self.renewed(None, EARLY_WHEN_IDLE).await;
+            }
+        };
+        futures::join!(connect, renew);
     }
 
     // ---- tokens ----
@@ -626,8 +747,9 @@ impl ChatGpt {
             .ok_or(Problem::Busy.into())
     }
 
-    /// The access token, unless it is due for renewal or is the one that was just `rejected`.
-    fn usable(&self, rejected: Option<&str>) -> Result<Option<String>, AuthError> {
+    /// The access token, unless it ends within `early` seconds or is the one that was just
+    /// `rejected`.
+    fn usable(&self, rejected: Option<&str>, early: u64) -> Result<Option<String>, AuthError> {
         let state = guard(&self.0.state);
         let Some(t) = &state.saved.tokens else {
             return Err(if state.saved.ended {
@@ -640,29 +762,33 @@ impl ChatGpt {
         if !has_plan(t) {
             return Err(Problem::PlanUseOff.into());
         }
-        let fresh = t.expires_at > now() + EARLY && rejected != Some(t.access.as_str());
+        let fresh = t.expires_at > now() + early && rejected != Some(t.access.as_str());
         Ok(fresh.then(|| t.access.clone()))
     }
 
     async fn access_token(&self, rejected: Option<&str>) -> Result<String, AuthError> {
-        if let Some(t) = self.usable(rejected)? {
+        if let Some(t) = self.usable(rejected, EARLY)? {
             return Ok(t);
         }
+        self.renewed(rejected, EARLY).await
+    }
+
+    async fn renewed(&self, rejected: Option<&str>, early: u64) -> Result<String, AuthError> {
         let me = self.clone();
         let rejected = rejected.map(str::to_string);
         // In its own task: if the caller is cancelled half-way, the new refresh token (the old
         // one is already used up) must still be saved.
-        tokio::spawn(async move { me.renew(rejected.as_deref()).await })
+        tokio::spawn(async move { me.renew(rejected.as_deref(), early).await })
             .await
             .map_err(|_| AuthError::from(Problem::Other))?
     }
 
-    async fn renew(&self, rejected: Option<&str>) -> Result<String, AuthError> {
+    async fn renew(&self, rejected: Option<&str>, early: u64) -> Result<String, AuthError> {
         let _gate = self.0.gate.lock().await;
         let _lock = self.lock().await?;
         self.sync();
         // Someone else may have renewed it while we waited.
-        if let Some(t) = self.usable(rejected)? {
+        if let Some(t) = self.usable(rejected, early)? {
             return Ok(t);
         }
         let (saved, departures) = {
@@ -737,8 +863,7 @@ impl ChatGpt {
     /// One call to the token endpoint. Never repeated here: codes and refresh tokens work once.
     async fn token_call(&self, form: &[(&str, &str)]) -> Result<TokenAnswer, Failure> {
         let resp = self
-            .0
-            .http
+            .http()
             .post(&self.0.ep.token)
             .timeout(AUTH_TIMEOUT)
             .form(form)
@@ -754,8 +879,7 @@ impl ChatGpt {
 
     async fn get_public<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T, AuthError> {
         let resp = self
-            .0
-            .http
+            .http()
             .get(url)
             .timeout(AUTH_TIMEOUT)
             .send()
@@ -793,17 +917,25 @@ impl ChatGpt {
         let mut tries = 0;
         let mut pause = self.0.ep.retry_delay;
         loop {
+            let http = self.http();
             let req = match &body {
-                Some(b) => self
-                    .0
-                    .http
+                Some(b) => http
                     .post(&url)
                     .header("content-type", "application/json")
                     .header("accept", "text/event-stream")
                     .body(b.clone()),
-                None => self.0.http.get(&url).timeout(AUTH_TIMEOUT),
+                None => http.get(&url).timeout(AUTH_TIMEOUT),
             };
-            let failure = match req.bearer_auth(&token).send().await {
+            let sent = req.bearer_auth(&token).send().await;
+            {
+                let mut line = guard(&self.0.line);
+                match &sent {
+                    Ok(_) => line.used = Some(SystemTime::now()),
+                    // Whatever is wrong with this connection, the next request gets another one.
+                    Err(_) => self.new_line(&mut line),
+                }
+            }
+            let failure = match sent {
                 Ok(r) if r.status().is_success() => return Ok(r),
                 Ok(r) if r.status() == StatusCode::UNAUTHORIZED && !renewed => {
                     renewed = true;
@@ -846,17 +978,38 @@ fn has_plan(t: &Tokens) -> bool {
 async fn read_failure(resp: reqwest::Response) -> Failure {
     let status = resp.status().as_u16();
     let body = tokio::time::timeout(Duration::from_secs(10), resp.bytes()).await;
-    let code = body
+    let body = body
         .ok()
         .and_then(Result::ok)
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .map(|v| error_code(&v))
         .unwrap_or_default();
+    let code = error_code(&body);
     // The message in the body can repeat what was sent, so only the code is kept.
     tracing::warn!(status, code, "ChatGPT refused a request");
     Failure {
         error: classify(status, &code),
         status,
         code,
+        unwanted: Wish::named(&body),
     }
+}
+
+fn new_client(ep: &Endpoints) -> reqwest::Result<reqwest::Client> {
+    let mut http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        // The longest silence allowed while an answer is streaming.
+        .read_timeout(Duration::from_secs(300))
+        // A new connection takes several trips to OpenAI and back, so it is kept for the next
+        // request. The small checks notice when it has died.
+        .pool_idle_timeout(KEEP_OPEN)
+        .http2_keep_alive_interval(Duration::from_secs(20))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true)
+        .tcp_keepalive(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("assistant-jv/", env!("CARGO_PKG_VERSION")));
+    if ep.api.starts_with("http://127.0.0.1") {
+        http = http.no_proxy();
+    }
+    http.build()
 }

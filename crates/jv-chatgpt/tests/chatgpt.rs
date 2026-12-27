@@ -46,6 +46,10 @@ struct Sim {
     answers: VecDeque<ResponseTemplate>,
     calls: Vec<Value>,
     models_calls: u32,
+    /// Connections opened ahead of time.
+    heads: u32,
+    /// Added to what the list says about the first model.
+    models: Value,
     reject_all: bool,
     revoked: Vec<String>,
 }
@@ -142,9 +146,15 @@ impl Respond for Fake {
         let path = req.url.path();
         if path.starts_with("/v1/") {
             if path == "/v1/models" {
-                s.models_calls += 1;
+                s.models_calls += u32::from(req.method.as_str() == "GET");
             } else {
                 s.calls.push(req.body_json().unwrap());
+            }
+            if req.method.as_str() == "HEAD" {
+                // Only opening the connection: nothing about the person may be in it.
+                assert!(!req.headers.contains_key("authorization") && req.body.is_empty());
+                s.heads += 1;
+                return ResponseTemplate::new(401);
             }
             let want = format!("Bearer at-secret-{}", s.serial);
             if s.reject_all || req.headers["authorization"] != want.as_str() {
@@ -175,11 +185,18 @@ impl Respond for Fake {
                 ResponseTemplate::new(200).set_delay(s.revoke_delay)
             }
             "/api/accounts/oauth/token" => s.token(&form(req)),
-            "/v1/models" => ResponseTemplate::new(200).set_body_json(json!({"models": [
-                {"slug": "hidden", "display_name": "Hidden", "visibility": "hide"},
-                {"slug": "model-b", "display_name": "Model B", "visibility": "list"},
-                {"slug": "model-a", "visibility": "list"},
-            ]})),
+            "/v1/models" => {
+                let mut b =
+                    json!({"slug": "model-b", "display_name": "Model B", "visibility": "list"});
+                for (k, v) in s.models.as_object().unwrap() {
+                    b[k] = v.clone();
+                }
+                ResponseTemplate::new(200).set_body_json(json!({"models": [
+                    {"slug": "hidden", "display_name": "Hidden", "visibility": "hide"},
+                    b,
+                    {"slug": "model-a", "visibility": "list"},
+                ]}))
+            }
             "/v1/responses" => s.answers.pop_front().unwrap_or_else(|| sse(&[completed()])),
             _ => ResponseTemplate::new(404),
         }
@@ -239,6 +256,8 @@ impl World {
             answers: VecDeque::new(),
             calls: vec![],
             models_calls: 0,
+            heads: 0,
+            models: json!({}),
             reject_all: false,
             revoked: vec![],
         }));
@@ -328,6 +347,12 @@ impl World {
         panic!("revoked: {:?}, not {tokens:?}", self.sim().revoked);
     }
 
+    /// How often the list of models was fetched, and a connection opened ahead of time.
+    fn opened(&self) -> (u32, u32) {
+        let s = self.sim();
+        (s.models_calls, s.heads)
+    }
+
     async fn ask(&self, req: ModelRequest) -> veilrig_core::Result<Vec<ModelChunk>> {
         let mut s = self.gpt.provider(None).stream(req).await?;
         let mut out = vec![];
@@ -367,6 +392,7 @@ fn hello() -> ModelRequest {
         }],
         max_tokens: 2048,
         temperature: Some(0.5),
+        quick: false,
     }
 }
 
@@ -806,7 +832,7 @@ async fn text_and_two_tool_calls() {
         *first,
         json!({
             "model": "model-b", "store": false, "stream": true, "instructions": "be kind",
-            "reasoning": {"effort": "low"},
+            "reasoning": {"effort": "low"}, "text": {"verbosity": "low"},
             "input": [{"role": "user", "content": [{"type": "input_text", "text": "prompt-secret"}]}],
             "tools": [{"type": "namespace", "name": "assistant",
                 "description": first["tools"][0]["description"],
@@ -885,6 +911,107 @@ async fn it_asks_for_brief_thinking_until_a_model_refuses_that() {
         .map(|c| c["reasoning"]["effort"].as_str())
         .collect();
     assert_eq!(effort, [Some("low"), Some("low"), None, None]);
+}
+
+/// What was asked for in each request: effort, and whether to be brief.
+fn wishes(w: &World) -> Vec<(Option<String>, bool)> {
+    let one = |c: &Value| {
+        (
+            c["reasoning"]["effort"].as_str().map(str::to_string),
+            c["text"]["verbosity"] == "low",
+        )
+    };
+    w.sim().calls.iter().map(one).collect()
+}
+
+fn talk() -> ModelRequest {
+    ModelRequest {
+        quick: true,
+        ..hello()
+    }
+}
+
+#[tokio::test]
+async fn what_a_model_refuses_is_named_and_only_that_is_left_out() {
+    let w = World::signed_in().await;
+    let named = |param: &str| {
+        ResponseTemplate::new(400).set_body_json(json!({"error": {
+            "code": "unsupported_value", "param": param, "message": "no"}}))
+    };
+    w.sim().answers = [
+        named("reasoning.effort"),
+        sse(&[completed()]),
+        named("text.verbosity"),
+    ]
+    .into();
+    let p = w.gpt.provider(None);
+    for r in [talk(), talk(), talk(), hello()] {
+        p.complete(r).await.unwrap();
+    }
+    let low = |brief| (Some("low".to_string()), brief);
+    assert_eq!(
+        wishes(&w),
+        [
+            (Some("none".into()), true),
+            low(true), // the first request again
+            low(true),
+            low(false),
+            low(false),
+            low(false),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_list_of_models_spares_the_first_try() {
+    let w = World::signed_in().await;
+    w.sim().models = json!({"support_verbosity": false,
+        "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}]});
+    w.ask(talk()).await.unwrap();
+    assert_eq!(wishes(&w), [(Some("low".into()), false)]);
+}
+
+#[tokio::test]
+async fn warming_up_sends_nothing_and_is_not_repeated() {
+    let w = World::signed_in().await;
+    let p = w.gpt.provider(None);
+    // The first time it fetches the list of models, which the first request needs.
+    p.warm().await;
+    p.warm().await;
+    assert_eq!(w.opened(), (1, 0));
+    w.ask(hello()).await.unwrap();
+    assert_eq!(w.sim().models_calls, 1);
+
+    let w = World::signed_in().await;
+    let p = w.gpt.provider(Some("model-a".into()));
+    for _ in 0..5 {
+        p.warm().await;
+    }
+    assert_eq!(w.opened(), (0, 1));
+    assert!(w.sim().calls.is_empty());
+
+    // Signed out: not even that.
+    let w = World::new().await;
+    w.gpt.provider(None).warm().await;
+    w.gpt.provider(Some("model-a".into())).warm().await;
+    assert_eq!(w.opened(), (0, 0));
+}
+
+#[tokio::test]
+async fn warming_up_renews_a_token_that_ends_soon() {
+    let w = World::new().await;
+    w.sim().expires_in = 200;
+    w.sign_in("client_id=oaiapp_1&code=code-secret")
+        .await
+        .0
+        .unwrap();
+    w.sim().expires_in = 3600;
+    let p = w.gpt.provider(Some("model-a".into()));
+    p.warm().await;
+    assert_eq!(w.sim().refreshes, 1);
+    // The request does not have to do it.
+    p.complete(hello()).await.unwrap();
+    assert_eq!(w.sim().refreshes, 1);
 }
 
 #[tokio::test]

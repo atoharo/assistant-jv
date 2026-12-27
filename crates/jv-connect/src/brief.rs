@@ -165,6 +165,7 @@ async fn ask_model(p: &Arc<dyn ModelProvider>, system: &str, text: String) -> Op
         tools: vec![],
         max_tokens: 2048,
         temperature: None,
+        quick: false,
     };
     let answer = tokio::time::timeout(Duration::from_secs(25), p.complete(req))
         .await

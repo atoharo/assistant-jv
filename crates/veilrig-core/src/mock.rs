@@ -811,6 +811,27 @@ mod tests {
     }
 
     #[test]
+    fn a_video_on_another_monitor_is_not_waited_for() {
+        let m = Arc::new(MockPlatform::new(100, 100));
+        // Only the right half never stops changing.
+        m.set_frame_generator(|n| {
+            let mut f = Frame::solid(100, 100, [255, 255, 255, 255]);
+            if n % 2 == 0 {
+                f.redact(&[Rect::new(50, 0, 50, 100)], (0, 0));
+            }
+            f
+        });
+        let e = Executor::new(
+            m,
+            Arc::new(NullOverlay),
+            SafetyPolicy::new(SafetyConfig::default()),
+        )
+        .with_speed(SpeedProfile::Fastest, 0.0);
+        assert!(!e.settle_adaptive(300).unwrap());
+        assert!(e.settle_in(Some(Rect::new(0, 0, 50, 100)), 3000).unwrap());
+    }
+
+    #[test]
     fn adaptive_settle_zero_cap_is_the_fixed_pause_and_honours_stop() {
         let m = Arc::new(MockPlatform::new(8, 8));
         let e = exec(m.clone(), SafetyConfig::default(), SpeedProfile::Fastest);

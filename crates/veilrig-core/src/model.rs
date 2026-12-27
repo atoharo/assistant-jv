@@ -78,6 +78,10 @@ pub struct ModelRequest {
     pub tools: Vec<ToolSpec>,
     pub max_tokens: u32,
     pub temperature: Option<f32>,
+    /// Somebody is only talking: a quick answer is worth more than a long thought. A hint; providers
+    /// may ignore it.
+    #[serde(default)]
+    pub quick: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -148,6 +152,11 @@ pub trait ModelProvider: Send + Sync {
     fn model(&self) -> &str;
 
     async fn stream(&self, req: ModelRequest) -> Result<ChunkStream>;
+
+    /// A request is probably about to come: open the connection now, so that it does not have to
+    /// wait for that. Sends nothing about the person or the task. Called often; must be cheap and
+    /// may do nothing.
+    async fn warm(&self) {}
 
     /// Non-streaming convenience: drains [`ModelProvider::stream`].
     async fn complete(&self, req: ModelRequest) -> Result<ModelResponse> {
