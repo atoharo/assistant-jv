@@ -1,13 +1,14 @@
 # Terms of use
 
-Version 2026-12-26. Assistant JV is free, open-source software made by volunteers
+Version 2026-12-27. Assistant JV is free, open-source software made by volunteers
 (`https://github.com/atoharo/assistant-jv`). "We" means the people who contribute to it. By accepting
 these terms or using the app, you agree to them. If you do not agree, do not use the app.
 
 ## What the app does
 
 Assistant JV listens for its name, looks at your screen, and uses your mouse and keyboard to do what you
-ask. For a few seconds after it has spoken, it also listens without its name. It decides what to do with
+ask. For a few seconds after it has spoken, it also listens without its name. If you let it
+learn your voice, it answers you without its name at any time. It decides what to do with
 an AI model from OpenAI, through your own ChatGPT account.
 
 ## The risks

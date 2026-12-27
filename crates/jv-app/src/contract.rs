@@ -111,6 +111,8 @@ pub struct Settings {
     pub voice_volume: f32,
     /// 0.0 (dark) ..= 1.0 (clear).
     pub glass: f32,
+    /// Answer the learned voice without the assistant's name. Does nothing before one is learned.
+    pub name_free: bool,
     /// "auto" (English, Tagalog, Taglish), "en" or "tl".
     pub language: String,
     /// Empty = the first model ChatGPT offers.
@@ -135,6 +137,7 @@ impl Default for Settings {
             voice_speed: 1.0,
             voice_volume: 1.0,
             glass: 0.5,
+            name_free: true,
             language: "auto".into(),
             model: String::new(),
             blocked: [
@@ -170,6 +173,24 @@ pub struct Question {
     pub yes: String,
 }
 
+/// Learning the person's voice, so that they can leave out the name.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum KnownVoice {
+    #[default]
+    No,
+    /// Getting ready: a small download the first time.
+    Preparing,
+    /// Read this aloud; `done` of `of` are finished. `again`: the last one was not clear.
+    Reading {
+        sentence: &'static str,
+        done: usize,
+        of: usize,
+        again: bool,
+    },
+    Yes,
+    Failed(String),
+}
+
 /// Everything the UI needs for one frame. Cheap to clone.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct View {
@@ -200,6 +221,7 @@ pub struct View {
     pub speech: Download,
     /// How big that download is, in bytes, so the person knows before starting it. 0 = not known.
     pub speech_bytes: u64,
+    pub known_voice: KnownVoice,
     pub connections: Vec<Connection>,
     /// A newer version, if there is one.
     pub update: Option<String>,
@@ -217,6 +239,9 @@ pub enum Action {
     AskScreen,
     AskControl,
     DownloadSpeech,
+    LearnVoice,
+    CancelLearnVoice,
+    ForgetVoice,
     SignIn,
     CancelSignIn,
     SignOut,
@@ -249,7 +274,7 @@ pub enum Action {
 }
 
 /// Bumped whenever TERMS.md or PRIVACY.md changes in substance: people are asked again.
-pub const TERMS_VERSION: &str = "2026-12-26";
+pub const TERMS_VERSION: &str = "2026-12-27";
 
 pub trait Backend: Send + Sync {
     fn view(&self) -> View;

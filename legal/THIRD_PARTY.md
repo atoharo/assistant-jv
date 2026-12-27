@@ -66,6 +66,12 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+### CAM++, voice recognition (only with "Learn my voice")
+
+- By the 3D-Speaker team, Alibaba. https://github.com/modelscope/3D-Speaker
+- Converted for sherpa-onnx: https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models
+- Licence: Apache License 2.0
+
 ### Whisper small and large-v3-turbo, speech to text
 
 - By OpenAI. https://github.com/openai/whisper

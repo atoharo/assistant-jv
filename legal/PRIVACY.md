@@ -1,6 +1,6 @@
 # Privacy
 
-Version 2026-12-26.
+Version 2026-12-27.
 
 ## In short
 
@@ -23,13 +23,27 @@ Version 2026-12-26.
 - Why: to hear the app's name and your request.
 - How long: dropped after it is turned into text.
 
+### Your voice print, only if you choose "Learn my voice"
+
+- What: a list of numbers worked out from four sentences you read aloud, to tell your voice from others. In some
+  countries the law calls this biometric data. The recording of the sentences is not kept.
+- Where: a private file on your computer. The comparing is done on your computer too.
+- Who receives it: nobody.
+- Why: so that you do not have to say the app's name. It is a convenience, not a lock: a similar voice or a
+  recording of you can pass.
+- How long: until you choose "Forget my voice" in Settings, or "Delete my data".
+- Learn only your own voice, or that of someone who has agreed.
+
 ### Speech that is not for the app, as text
 
 - Where: only in the computer's working memory. Not saved.
 - Who receives it: nobody, unless the app takes it for a request. Then it is sent to OpenAI like any request.
 - When that can happen: the app can mishear its name. Also, for about 8 seconds after it has spoken or finished
   something, **it listens without its name**, so that you can go on talking. In that time, it takes what it hears
-  for a request if it sounds like one, whoever says it.
+  for a request if it sounds like one, whoever says it. If you let the app learn your voice, it also takes what
+  **you** say for a request without its name whenever it sounds like a request or a question, even when you say it
+  to someone else or on a call. When it has asked you something, it takes whatever you say within about 30 seconds
+  for the answer. Mute the microphone for such talks, or switch this off in Settings.
 - Why: to notice the app's name, and to let you answer without repeating it.
 - How long: dropped right away when it is not taken for a request.
 

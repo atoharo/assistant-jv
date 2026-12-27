@@ -6,7 +6,9 @@
 
 use crate::tts::{ECHO_WINDOW, Speaker, announce_with};
 use crate::vad::{Vad, VadConfig, VadEvent};
+use crate::voiceprint::{VoiceId, VoicePrint};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -31,6 +33,9 @@ pub enum VoiceEvent {
     },
     /// Someone started talking (nobody knows yet to whom).
     SpeechStart,
+    /// Someone who is probably talking to the assistant (no name needed now) has stopped, and what
+    /// they said is being worked out. Followed by [`VoiceEvent::SpeechStart`] if they go on.
+    Understanding,
     /// The assistant was called by name and nothing else ("JV?"): answer "Yes?". What is said
     /// next does not need the name.
     Called,
@@ -89,7 +94,11 @@ pub struct VoiceController {
     busy: Option<BusyHook>,
     may_approve: Option<ApproveHook>,
     gate: NameGate,
+    owner: Option<Owner>,
 }
+
+/// The person whose voice was learned.
+type Owner = (Arc<dyn VoiceId>, VoicePrint);
 
 /// How much of an utterance is transcribed to find out whether the name is in it.
 const NAME_CHECK_MS: usize = 2_500;
@@ -101,6 +110,29 @@ const INTERRUPT_CHECK_MS: usize = 1_000;
 const NO_SOUND_MS: usize = 5_000;
 /// A yes that starts this soon after he stopped talking may be the room's echo of his voice.
 const ECHO_TAIL: Duration = Duration::from_millis(700);
+
+/// With the name required, recognition starts after this pause, before the person is surely done.
+const PAUSE_MS: u32 = 160;
+/// A request that reads complete is acted on after this much silence.
+const DONE_MS: u32 = 340;
+/// "Open Chrome and ...": they are still thinking.
+const UNFINISHED_MS: u32 = 1_100;
+/// After a request was taken in a short breath, the rest of it begins within this time.
+const CONTINUES: Duration = Duration::from_millis(1_500);
+/// The owner of the known voice may answer his question without the name for this long.
+const OWNER_WINDOW: Duration = Duration::from_secs(30);
+
+/// A look at an utterance that began in a pause.
+struct Early {
+    no: u64,
+    heard: Option<(Context, Heard)>,
+    /// They went on talking: do not bother.
+    dropped: Arc<AtomicBool>,
+    /// It could not be recognised; said when the person is done, not if they go on.
+    failed: Option<String>,
+    /// [`VoiceEvent::Understanding`] was sent.
+    told: bool,
+}
 
 /// What was going on when an utterance began.
 #[derive(Debug, Clone, Copy, Default)]
@@ -117,6 +149,12 @@ struct Context {
     just_spoke: bool,
     /// He had just asked something, or answered his name: any reply is meant for him.
     expected: bool,
+    /// He was used within [`OWNER_WINDOW`].
+    recent: bool,
+    /// It began right after a request was taken: probably the rest of it.
+    continues: bool,
+    /// The known voice was heard within [`OWNER_WINDOW`].
+    owner_recent: bool,
 }
 
 /// What the recognisers made of an utterance when the name matters.
@@ -128,10 +166,16 @@ enum Heard {
     Text {
         text: String,
         sure: bool,
+        /// It is the voice that was learned.
+        owner: bool,
     },
 }
 
 enum Job {
+    /// What an early look (by number) found; acted on when the person is done.
+    Look(u64, Context, Heard),
+    /// It could not be recognised.
+    LookFailed(u64, String),
     Heard(Context, Heard),
     /// "<name>, stop" was heard while the assistant was talking.
     Interrupt(u64),
@@ -160,6 +204,7 @@ impl VoiceController {
             speaker: None,
             decider: None,
             confirms: None,
+            owner: None,
         }
     }
 
@@ -167,6 +212,12 @@ impl VoiceController {
     /// [`ConfirmBroker`]). With none pending those words are ordinary speech.
     pub fn with_confirms(mut self, b: Arc<ConfirmBroker>) -> Self {
         self.confirms = Some(b);
+        self
+    }
+
+    /// Know this voice: its owner may ask for something without saying the name first.
+    pub fn with_owner(mut self, id: Arc<dyn VoiceId>, print: VoicePrint) -> Self {
+        self.owner = Some((id, print));
         self
     }
 
@@ -243,9 +294,15 @@ impl VoiceController {
     }
 
     fn vad_config(&self) -> VadConfig {
+        let strict = self.cfg.needs_name();
         VadConfig {
             threshold: self.cfg.vad_threshold,
-            silence_ms: self.cfg.silence_ms,
+            silence_ms: if strict {
+                self.cfg.silence_ms.max(UNFINISHED_MS)
+            } else {
+                self.cfg.silence_ms
+            },
+            pause_ms: if strict { PAUSE_MS } else { 0 },
             ..Default::default()
         }
     }
@@ -260,7 +317,20 @@ impl VoiceController {
         let emit = |e: VoiceEvent| {
             let _ = events.send(e);
         };
-        let mut vad = Vad::new(self.vad_config());
+        let detector = {
+            let stt = self.stt.clone();
+            tokio::task::spawn_blocking(move || stt.detector())
+                .await
+                .ok()
+                .flatten()
+        };
+        let mut vad = Vad::new(self.vad_config()).with_detector(detector);
+        let mut early: Option<Early> = None;
+        let mut look_no = 0u64;
+        // Looks at utterances that are over: acted on as soon as they are ready.
+        let mut over: Vec<u64> = vec![];
+        let mut owner_heard: Option<Instant> = None;
+        let mut taken: Option<Instant> = None;
         let (jobs_tx, mut jobs) = mpsc::unbounded_channel::<Job>();
         let mut session: Option<Session> = None;
         let mut utterance_no = 0u64;
@@ -345,394 +415,523 @@ impl VoiceController {
             // Wake up when the window closes, also when no sound arrives.
             let closes = last_active.map_or_else(Instant::now, |t| t + follow_up);
             tokio::select! {
-                            _ = tokio::time::sleep_until(closes.into()), if strict && window => {}
-                            chunk = audio.recv(), if audio_open => match chunk {
-                                None => audio_open = false,
-                                // While the agent talks, either ignore the microphone (the original behaviour)
-                                // or listen with a higher bar so it does not hear itself.
-                                Some(_) if playing && self.cfg.barge_in == BargeIn::Off => {
-                                    if strict {
-                                        vad.reset(); // half a sentence from before does not join the next one
-                                    }
-                                }
-                                // The microphone was closed or changed.
-                                Some(samples) if samples.is_empty() => {
-                                    vad.reset();
-                                    dead_samples = Some(0);
-                                }
-                                Some(samples) => {
-                                    if let Some(n) = dead_samples {
-                                        if samples.iter().any(|s| *s != 0) {
-                                            dead_samples = None;
-                                        } else if n + samples.len() >= NO_SOUND_MS * 16 {
-                                            dead_samples = None;
-                                            emit(VoiceEvent::Error("The microphone is on, but no sound comes in. Allow the microphone for this app in your system's privacy settings, or choose another microphone, then turn listening off and on again.".into()));
-                                        } else {
-                                            dead_samples = Some(n + samples.len());
-                                        }
-                                    }
-                                    let was_speaking = vad.is_speaking();
-                                    let n = samples.len();
-                                    vad.set_threshold(match (playing, self.cfg.barge_in) {
-                                        (true, BargeIn::Auto) => self.cfg.vad_threshold * self.cfg.barge_in_factor.max(1.0),
-                                        _ => self.cfg.vad_threshold,
-                                    });
-                                    for ev in vad.push(&samples) {
-                                        match ev {
-                                            VadEvent::SpeechStart => {
-                                                utterance_no += 1;
-                                                samples_since_partial = 0;
-                                                early_text = None;
-                                                // Wake the screen sampler (if enabled) so a recent frame is ready.
-                                                self.agent.note_activity();
-                                                shown = None;
-                                                since_check = 0;
-                                                context = Context {
-                                                    follow_up: window && !playing,
-                                                    asking: self.confirms.as_ref().and_then(|b| b.pending()).map(|p| p.id),
-                                                    working: working || elsewhere,
-                                                    playing,
-                                                    just_spoke: playing || spoke_until.is_some_and(|t| t.elapsed() < ECHO_TAIL),
-                                                    expected,
-                                                };
-                                                if playing && strict {
-                                                    // Only "<name>, stop" interrupts; see Job::Interrupt.
-                                                } else if playing {
-                                                    if let Some(sp) = &self.speaker {
-                                                        sp.stop();
+                                                    _ = tokio::time::sleep_until(closes.into()), if strict && window => {}
+                                                    chunk = audio.recv(), if audio_open => match chunk {
+                                                        None => {
+                                                            audio_open = false;
+                                                            if let Some(e) = early.take() {
+                                                                match e.heard {
+                                                                    Some((c, h)) => {
+                                                                        pending_jobs += 1;
+                                                                        undecided += 1;
+                                                                        let _ = jobs_tx.send(Job::Heard(c, h));
+                                                                    }
+                                                                    None => over.push(e.no),
+                                                                }
+                                                            }
+                                                        }
+                                                        // While the agent talks, either ignore the microphone (the original behaviour)
+                                                        // or listen with a higher bar so it does not hear itself.
+                                                        Some(_) if playing && self.cfg.barge_in == BargeIn::Off => {
+                                                            if strict {
+                                                                // What was finished before he began to talk still counts.
+                                                    if vad.silent_ms() >= DONE_MS && let Some(e) = early.take() {
+                                                        match e.heard {
+                                                            Some((c, h)) => {
+                                                                pending_jobs += 1;
+                                                                undecided += 1;
+                                                                let _ = jobs_tx.send(Job::Heard(c, h));
+                                                            }
+                                                            None => over.push(e.no),
+                                                        }
                                                     }
-                                                    emit(VoiceEvent::BargeIn);
-                                                }
-                                                emit(VoiceEvent::SpeechStart);
-                                            }
-                                            VadEvent::End(pcm) => {
-                                                finished_no = utterance_no;
-                                                pending_jobs += 1;
-                                                undecided += 1;
-                                                if strict {
-                                                    self.spawn_hear(pcm, context, jobs_tx.clone());
-                                                } else {
-                                                    self.spawn_final(pcm, jobs_tx.clone());
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if strict && was_speaking && vad.is_speaking() {
-                                        // His own voice through the speakers may never let an utterance end,
-                                        // so look for "<name>, stop" in the last seconds while it goes on.
-                                        since_check += n;
-                                        if context.playing && playing && since_check >= INTERRUPT_CHECK_MS * 16
-                                            && let Some(snap) = vad.snapshot() {
-                                                since_check = 0;
-                                                pending_jobs += 1;
-                                                self.spawn_interrupt(utterance_no, tail(&snap, NAME_CHECK_MS), jobs_tx.clone());
-                                        }
-                                    } else if was_speaking && vad.is_speaking() {
-                                        samples_since_partial += n;
-                                        if samples_since_partial >= partial_every {
-                                            samples_since_partial = 0;
-                                            if let Some(snap) = vad.snapshot() {
-                                                pending_jobs += 1;
-                                                self.spawn_partial(utterance_no, snap, jobs_tx.clone());
-                                            }
-                                        }
-                                    }
-                                }
-                            },
-                            Some(job) = jobs.recv() => {
-                                pending_jobs -= 1;
-                                match job {
-                                    Job::Failed(e, last) => {
-                                        if last {
-                                            undecided = undecided.saturating_sub(1);
-                                        }
-                                        emit(VoiceEvent::Error(e));
-                                    }
-                                    Job::Skipped => {}
-                                    Job::Interrupt(no) => {
-                                        if no == interrupted_no || !self.speaker.as_ref().is_some_and(|s| s.is_speaking()) {
-                                            continue;
-                                        }
-                                        interrupted_no = no;
-                                        if let Some(sp) = &self.speaker {
-                                            sp.stop();
-                                        }
-                                        if let Some(s) = session.as_ref().filter(|s| !s.state().is_terminal()) {
-                                            s.stop("stopped by voice");
-                                        }
-                                        vad.reset();
+                                                    drop_look(&mut early);
+                                                                vad.reset(); // half a sentence from before does not join the next one
+                                                            }
+                                                        }
+                                                        // The microphone was closed or changed.
+                                                        Some(samples) if samples.is_empty() => {
+                                                            drop_look(&mut early);
+                                                            vad.reset();
+                                                            dead_samples = Some(0);
+                                                        }
+                                                        Some(samples) => {
+                                                            if let Some(n) = dead_samples {
+                                                                if samples.iter().any(|s| *s != 0) {
+                                                                    dead_samples = None;
+                                                                } else if n + samples.len() >= NO_SOUND_MS * 16 {
+                                                                    dead_samples = None;
+                                                                    emit(VoiceEvent::Error("The microphone is on, but no sound comes in. Allow the microphone for this app in your system's privacy settings, or choose another microphone, then turn listening off and on again.".into()));
+                                                                } else {
+                                                                    dead_samples = Some(n + samples.len());
+                                                                }
+                                                            }
+                                                            let was_speaking = vad.is_speaking();
+                                                            let n = samples.len();
+                                                            vad.set_threshold(match (playing, self.cfg.barge_in) {
+                                                                (true, BargeIn::Auto) => self.cfg.vad_threshold * self.cfg.barge_in_factor.max(1.0),
+                                                                _ => self.cfg.vad_threshold,
+                                                            });
+                                                            for ev in vad.push(&samples) {
+                                                                match ev {
+                                                                    VadEvent::SpeechStart => {
+                                                                        utterance_no += 1;
+                                                                        samples_since_partial = 0;
+                                                                        early_text = None;
+                                                                        // Wake the screen sampler (if enabled) so a recent frame is ready.
+                                                                        self.agent.note_activity();
+                                                                        shown = None;
+                                                                        since_check = 0;
+                                                                        context = Context {
+                                                                            follow_up: window && !playing,
+                                                                            asking: self.confirms.as_ref().and_then(|b| b.pending()).map(|p| p.id),
+                                                                            working: working || elsewhere,
+                                                                            playing,
+                                                                            just_spoke: playing || spoke_until.is_some_and(|t| t.elapsed() < ECHO_TAIL),
+                                                                            expected,
+                                                                            recent: last_active.is_some_and(|t| t.elapsed() < OWNER_WINDOW),
+                                                                            continues: taken.is_some_and(|t| t.elapsed() < CONTINUES),
+            owner_recent: owner_heard.is_some_and(|t| t.elapsed() < OWNER_WINDOW),
+                                                                        };
+                                                                        if playing && strict {
+                                                                            // Only "<name>, stop" interrupts; see Job::Interrupt.
+                                                                        } else if playing {
+                                                                            if let Some(sp) = &self.speaker {
+                                                                                sp.stop();
+                                                                            }
+                                                                            emit(VoiceEvent::BargeIn);
+                                                                        }
+                                                                        emit(VoiceEvent::SpeechStart);
+                                                                    }
+                                                                    VadEvent::Pause(pcm) => {
+                                                                        drop_look(&mut early);
+                                                                        look_no += 1;
+                                                                        pending_jobs += 1;
+                                                                        undecided += 1;
+                                                                        let dropped = Arc::new(AtomicBool::new(false));
+                                                                        early = Some(Early { no: look_no, heard: None, dropped: dropped.clone(), told: false, failed: None, });
+                                                                        self.spawn_look(look_no, pcm, context, dropped, jobs_tx.clone());
+                                                                    }
+                                                                    VadEvent::Resume => {
+                                                                        if early.as_ref().is_some_and(|e| e.told) {
+                                                                            emit(VoiceEvent::SpeechStart);
+                                                                        }
+                                                                        drop_look(&mut early);
+                                                                    }
+                                                                    VadEvent::End(_) if early.is_some() => {
+                                                                        finished_no = utterance_no;
+                                                                        if let Some(e) = early.take() {
+                                                                            match e.heard {
+                                                                                Some((c, h)) => {
+                                                                                    pending_jobs += 1;
+                                                                                    undecided += 1;
+                                                                                    let _ = jobs_tx.send(Job::Heard(c, h));
+                                                                                }
+                                                                                None => over.push(e.no),
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    VadEvent::End(pcm) => {
+                                                                        finished_no = utterance_no;
+                                                                        pending_jobs += 1;
+                                                                        undecided += 1;
+                                                                        if strict {
+                                                                            self.spawn_hear(pcm, context, jobs_tx.clone());
+                                                                        } else {
+                                                                            self.spawn_final(pcm, jobs_tx.clone());
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            if early.as_ref().is_some_and(|e| e.failed.is_some()) && vad.silent_ms() >= DONE_MS
+                                        && let Some(why) = early.take().and_then(|e| e.failed)
+                                    {
+                                        vad.finish();
                                         finished_no = utterance_no;
-                                        last_active = Some(Instant::now());
-                                        emit(VoiceEvent::BargeIn);
-                                        emit(VoiceEvent::Command(VoiceCommand::Stop));
+                                        emit(VoiceEvent::Error(why));
                                     }
-                                    Job::Heard(ctx, heard) => {
-                                        undecided = undecided.saturating_sub(1);
-                                        let (text, sure) = match heard {
-                                            Heard::NotMine => {
-                                                emit(VoiceEvent::Ignored(String::new()));
-                                                continue;
-                                            }
-                                            Heard::Called => {
-                                                expected = true;
-                                                last_active = Some(Instant::now());
-                                                emit(VoiceEvent::Called);
-                                                continue;
-                                            }
-                                            Heard::Text { text, sure } => (text, sure),
-                                        };
-                                        let recent = self.speaker.as_ref().map(|sp| sp.recent_speech(ECHO_WINDOW)).unwrap_or_default();
-                                        if self.is_echo(&text) || (ctx.playing && is_piece_of(&text, &recent)) {
-                                            emit(VoiceEvent::Echo(String::new()));
-                                            continue;
-                                        }
-                                        let called = self.gate.judge(&text);
-                                        let bare = match &called {
-                                            Called::Request(r) => r.as_str(),
-                                            _ => text.as_str(),
-                                        };
-                                        // A no counts at any time. A yes counts only for the question that was
-                                        // already there when the person began to speak, only with the name or
-                                        // as a whole phrase, and never when it may be his own voice.
-                                        if let Some((b, q)) = self.confirms.as_ref().and_then(|b| Some((b, b.pending()?)))
-                                            && let Some(allow) = parse_confirm_answer(bare, &self.cfg.approve_words, &self.cfg.deny_words)
-                                        {
-                                            if !allow {
-                                                if b.resolve(false) {
-                                                    last_active = Some(Instant::now());
-                                                    emit(VoiceEvent::Answered(false));
-                                                }
-                                                continue;
-                                            }
-                                            if ctx.just_spoke || is_piece_of(&text, &recent) {
-                                                emit(VoiceEvent::Echo(String::new()));
-                                                continue;
-                                            }
-                                            if ctx.asking != Some(q.id) {
-                                                emit(VoiceEvent::Ignored(String::new()));
-                                                continue;
-                                            }
-                                            let clear = matches!(called, Called::Request(_)) || is_full_yes(&text);
-                                            let by_voice = self.may_approve.as_ref().is_none_or(|f| f(&q));
-                                            if clear && by_voice {
-                                                if b.pending().is_some_and(|p| p.id == q.id) && b.resolve(true) {
-                                                    last_active = Some(Instant::now());
-                                                    emit(VoiceEvent::Answered(true));
-                                                }
-                                            } else if clear || nagged != Some(q.id) {
-                                                nagged = Some(q.id);
-                                                emit(if by_voice { VoiceEvent::NeedsName } else { VoiceEvent::NeedsButton });
-                                            } else {
-                                                emit(VoiceEvent::Ignored(String::new()));
-                                            }
-                                            continue;
-                                        }
-            let live = session.clone().filter(|s| !s.state().is_terminal());
-                                        let named = called != Called::No || sure;
-                                        if let Some(cmd) = parse_command_with(bare, &self.cfg.cancel_words) {
-                                            // Without the name only what makes him do less: stop and pause.
-                                            let waiting = self.confirms.as_ref().filter(|b| b.pending().is_some());
-                                            let busy = live.is_some() || elsewhere || waiting.is_some();
-                                            let allowed = named || ctx.follow_up || (busy && cmd != VoiceCommand::Resume);
-                                            if !allowed || (ctx.playing && !named) {
-                                                emit(VoiceEvent::Ignored(String::new()));
-                                                continue;
-                                            }
-                                            if let Some(b) = waiting.filter(|_| cmd == VoiceCommand::Stop) {
-                                                b.resolve(false);
-                                            }
-                                            if let Some(sp) = self.speaker.as_ref().filter(|sp| sp.is_speaking() && cmd != VoiceCommand::Resume) {
-                                                sp.stop();
-                                                emit(VoiceEvent::BargeIn);
-                                            }
-                                            if let Some(s) = &live {
-                                                match cmd {
-                                                    VoiceCommand::Stop => s.stop("stopped by voice"),
-                                                    VoiceCommand::Pause => s.pause(),
-                                                    VoiceCommand::Resume => s.resume(),
-                                                }
-                                            }
-                                            last_active = Some(Instant::now());
-                                            emit(VoiceEvent::Command(cmd));
-                                            continue;
-                                        }
-                                        let request = match called {
-                                            Called::NameOnly => {
-                                                expected = true;
-                                                last_active = Some(Instant::now());
-                                                emit(VoiceEvent::Called);
-                                                continue;
-                                            }
-                                            Called::Request(r) if !is_courtesy(&r) && !is_noise(&r) => r,
-                                            Called::Request(_) => {
-                                                last_active = Some(Instant::now()); // "salamat, JV"
-                                                continue;
-                                            }
-                                            // The quick look heard the call; the better one only spelled the
-                                            // name in a way nobody knows.
-                                            Called::No if sure && !is_noise(&text) => {
-                                                match text.split_once(char::is_whitespace) {
-                                                    Some((name, rest)) if self.gate.maybe(name) => rest.trim().to_string(),
-                                                    _ => text,
-                                                }
-                                            }
-                                            Called::No
-                                                if ctx.follow_up
-                                                    && !ctx.playing
-                                                    && is_follow_up(&text)
-                                                    && (ctx.expected || sounds_like_request(&text)) => text,
-                                            Called::No => {
-                                                emit(VoiceEvent::Ignored(String::new()));
-                                                continue;
-                                            }
-                                        };
-                                        last_active = Some(Instant::now());
-                                        expected = false;
-                                        emit(VoiceEvent::Transcript(request.clone()));
-                                        if let Some(sp) = self.speaker.as_ref().filter(|sp| sp.is_speaking()) {
-                                            sp.stop();
-                                            emit(VoiceEvent::BargeIn);
-                                        }
-                                        if let Some(s) = live {
-                                            s.send_message(format!("Previous request: {}; correction: {request}", s.task()));
-                                            emit(VoiceEvent::Steered);
-                                        } else if self.on_request.as_ref().is_some_and(|f| f(&request)) {
-                                            emit(VoiceEvent::Handled);
-                                        } else {
-                                            let s = self.agent.start(request, self.start_opts.clone());
-                                            self.started(&s);
-                                            emit(VoiceEvent::SessionStarted { id: s.id(), early: false });
-                                            session = Some(s);
-                                        }
-                                    }
-                                    Job::Partial(no, text) => {
-                                        // Stale partials (older utterance, or after speech ended) are dropped.
-                                        if no != utterance_no || no <= finished_no || is_noise(&text) {
-                                            continue;
-                                        }
-                                        if self.is_echo(&text) {
-                                            continue; // never start a task from our own voice
-                                        }
-                                        emit(VoiceEvent::Partial(text.clone()));
-                                        let idle = session.as_ref().is_none_or(|s| s.state().is_terminal());
-                                        // With filtering on, only first words that are clearly a request (called
-                                        // by name, a command, "can you ...") may start a task early.
-                                        let sure = !self.cfg.ignore_unaddressed
-                                            || HeuristicDecider::new(self.cfg.wake_words.clone()).judge(&text)
-                                                == Answer::Yes;
-                                        if self.start_while_speaking
-                                            && self.on_request.is_none()
-                                            && sure
-                                            && idle
-                                            && early_text.is_none() && text.split_whitespace().count() >= 3 {
-                                            // A partial transcript may be the start of a longer request: never an instant command.
-                                            let opts = StartOptions { no_instant: true, ..self.start_opts.clone() };
-                                            let s = self.agent.start(text.clone(), opts);
-                                            self.started(&s);
-                                            emit(VoiceEvent::SessionStarted { id: s.id(), early: true });
-                                            early_text = Some(text);
-                                            last_active = Some(Instant::now());
-                                            session = Some(s);
-                                        }
-                                    }
-                                    Job::Final(text) => {
-                                        undecided = undecided.saturating_sub(1);
-                                        if is_noise(&text) {
-                                            continue;
-                                        }
-                                        if self.is_echo(&text) {
-                                            emit(VoiceEvent::Echo(text));
-                                            continue;
-                                        }
-                                        emit(VoiceEvent::Transcript(text.clone()));
-                                        // While a question is waiting, a bare "yes" / "no" answers it. It is
-                                        // never also a task or a correction.
-                                        if let Some(b) = self.confirms.as_ref().filter(|b| b.pending().is_some()) {
-                                            let said = parse_confirm_answer(
-                                                &text,
-                                                &self.cfg.approve_words,
-                                                &self.cfg.deny_words,
-                                            );
-                                            if said == Some(true)
-                                                && let Some(f) = &self.may_approve
-                                                && b.pending().is_some_and(|p| !f(&p))
-                                            {
-                                                emit(VoiceEvent::NeedsButton);
-                                                continue;
-                                            }
-                                            if let Some(allow) = said
-                                                && b.resolve(allow) {
-                                                    emit(VoiceEvent::Answered(allow));
-                                                    continue;
-                                                }
-                                        }
-                                        let live = session.clone().filter(|s| !s.state().is_terminal());
-                                        let command = parse_command_with(&text, &self.cfg.cancel_words);
-                                        if let (Some(cmd), Some(s)) = (command.clone(), live.as_ref()) {
-                                            match cmd {
-                                                VoiceCommand::Stop => s.stop("stopped by voice"),
-                                                VoiceCommand::Pause => s.pause(),
-                                                VoiceCommand::Resume => s.resume(),
-                                            }
-                                            emit(VoiceEvent::Command(cmd));
-                                            continue;
-                                        }
-                                        if let Some(cmd) = command {
-                                            if elsewhere {
-                                                emit(VoiceEvent::Command(cmd)); // the app's own task
-                                            }
-                                            continue; // a bare command with nothing running is not a task
-                                        }
-                                        // A task already started from these words was judged a request then.
-                                        if self.cfg.ignore_unaddressed && early_text.is_none() {
-                                            let decider: Arc<dyn Decider> = self.decider.clone().unwrap_or_else(|| {
-                                                Arc::new(HeuristicDecider::new(self.cfg.wake_words.clone()))
-                                            });
-                                            let in_conversation = last_active.is_some_and(|t| t.elapsed() < follow_up);
-                                            let act = match decider.addressed_to_me(&text).await {
-                                                Answer::Yes => true,
-                                                Answer::No => false,
-                                                // Cannot tell: a follow-up to what we just did, or background talk.
-                                                Answer::Unsure => in_conversation,
-                                            };
-                                            if !act {
-                                                emit(VoiceEvent::Ignored(text));
-                                                continue;
-                                            }
-                                        }
-                                        last_active = Some(Instant::now());
-                                        match (live, early_text.take()) {
-                                            (Some(s), Some(early)) => {
-                                                if early.trim() != text.trim() {
-                                                    s.send_message(format!("The complete request (supersedes the partial one): {text}"));
-                                                }
-                                                emit(VoiceEvent::Steered);
-                                            }
-                                            (Some(s), None) => {
-                                                // A correction: keep what was asked, add what changed.
-                                                if let Some(sp) = &self.speaker {
-                                                    sp.stop();
-                                                }
-                                                s.send_message(format!(
-                                                    "Previous request: {}; correction: {text}",
-                                                    s.task()
-                                                ));
-                                                emit(VoiceEvent::Steered);
-                                            }
-                                            (None, _) if self.on_request.as_ref().is_some_and(|f| f(&text)) => {
-                                                emit(VoiceEvent::Handled);
-                                            }
-                                            (None, _) => {
-                                                let s = self.agent.start(text, self.start_opts.clone());
-                                                self.started(&s);
-                                                emit(VoiceEvent::SessionStarted { id: s.id(), early: false });
-                                                session = Some(s);
+                                    if let Some(e) = early.as_mut()
+                                                                && !e.told && e.heard.is_none() && !playing
+                                                                && vad.silent_ms() >= DONE_MS
+                                                                && (context.follow_up || context.owner_recent)
+                                                            {
+                                                                e.told = true;
+                                                                emit(VoiceEvent::Understanding);
+                                                            }
+                        if early.as_ref().and_then(|e| e.heard.as_ref()).is_some_and(|(_, h)| vad.silent_ms() >= self.wait_for(h))
+                                                                && let Some((c, h)) = early.take().and_then(|e| e.heard)
+                                                            {
+                                                                vad.finish();
+                                                                finished_no = utterance_no;
+                                                                pending_jobs += 1;
+                                                                undecided += 1;
+                                                                let _ = jobs_tx.send(Job::Heard(c, h));
+                                                            }
+                                                            if strict && was_speaking && vad.is_speaking() {
+                                                                // His own voice through the speakers may never let an utterance end,
+                                                                // so look for "<name>, stop" in the last seconds while it goes on.
+                                                                since_check += n;
+                                                                if context.playing && playing && since_check >= INTERRUPT_CHECK_MS * 16
+                                                                    && let Some(snap) = vad.snapshot() {
+                                                                        since_check = 0;
+                                                                        pending_jobs += 1;
+                                                                        self.spawn_interrupt(utterance_no, tail(&snap, NAME_CHECK_MS), jobs_tx.clone());
+                                                                }
+                                                            } else if was_speaking && vad.is_speaking() {
+                                                                samples_since_partial += n;
+                                                                if samples_since_partial >= partial_every {
+                                                                    samples_since_partial = 0;
+                                                                    if let Some(snap) = vad.snapshot() {
+                                                                        pending_jobs += 1;
+                                                                        self.spawn_partial(utterance_no, snap, jobs_tx.clone());
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    },
+                                                    Some(job) = jobs.recv() => {
+                                                        pending_jobs -= 1;
+                                                        match job {
+                                                            Job::Failed(e, last) => {
+                                                                if last {
+                                                                    undecided = undecided.saturating_sub(1);
+                                                                }
+                                                                emit(VoiceEvent::Error(e));
+                                                            }
+                                                            Job::Skipped => {}
+                                                            Job::LookFailed(no, why) => {
+                                                    undecided = undecided.saturating_sub(1);
+                                                    if let Some(i) = over.iter().position(|n| *n == no) {
+                                                        over.remove(i);
+                                                        emit(VoiceEvent::Error(why));
+                                                    } else if let Some(e) = early.as_mut().filter(|e| e.no == no) {
+                                            e.failed = Some(why);
+                                            if vad.silent_ms() >= DONE_MS && let Some(e) = early.take().and_then(|e| e.failed) {
+                                                vad.finish();
+                                                finished_no = utterance_no;
+                                                emit(VoiceEvent::Error(e));
                                             }
                                         }
                                     }
-                                }
-                            }
-                        }
+                                    Job::Look(no, ctx, heard) => {
+                                                                undecided = undecided.saturating_sub(1);
+                                                                let ended = over.iter().position(|n| *n == no).map(|i| over.remove(i)).is_some();
+                                                                let current = early.as_ref().is_some_and(|e| e.no == no);
+                                                                if ended || (current && vad.silent_ms() >= self.wait_for(&heard)) {
+                                                                    if current {
+                                                                        early = None;
+                                                                        vad.finish();
+                                                                        finished_no = utterance_no;
+                                                                    }
+                                                                    pending_jobs += 1;
+                                                                    undecided += 1;
+                                                                    let _ = jobs_tx.send(Job::Heard(ctx, heard));
+                                                                } else if let Some(e) = early.as_mut().filter(|_| current) {
+                                                                    e.heard = Some((ctx, heard));
+                                                                }
+                                                            }
+                                                            Job::Interrupt(no) => {
+                                                                if no == interrupted_no || !self.speaker.as_ref().is_some_and(|s| s.is_speaking()) {
+                                                                    continue;
+                                                                }
+                                                                interrupted_no = no;
+                                                                if let Some(sp) = &self.speaker {
+                                                                    sp.stop();
+                                                                }
+                                                                if let Some(s) = session.as_ref().filter(|s| !s.state().is_terminal()) {
+                                                                    s.stop("stopped by voice");
+                                                                }
+                                                                drop_look(&mut early);
+                                                                vad.reset();
+                                                                finished_no = utterance_no;
+                                                                last_active = Some(Instant::now());
+                                                                emit(VoiceEvent::BargeIn);
+                                                                emit(VoiceEvent::Command(VoiceCommand::Stop));
+                                                            }
+                                                            Job::Heard(ctx, heard) => {
+                                                                undecided = undecided.saturating_sub(1);
+                                                                let (text, sure, owner) = match heard {
+                                                                    Heard::NotMine => {
+                                                                        emit(VoiceEvent::Ignored(String::new()));
+                                                                        continue;
+                                                                    }
+                                                                    Heard::Called => {
+                                                                        expected = true;
+                                                                        last_active = Some(Instant::now());
+                                                                        emit(VoiceEvent::Called);
+                                                                        continue;
+                                                                    }
+                                                                    Heard::Text { text, sure, owner } => (text, sure, owner),
+                                                                };
+                                                                if owner {
+                                                                    owner_heard = Some(Instant::now());
+                                                                }
+                                                                let recent = self.speaker.as_ref().map(|sp| sp.recent_speech(ECHO_WINDOW)).unwrap_or_default();
+                                                                if self.is_echo(&text) || (ctx.playing && is_piece_of(&text, &recent)) {
+                                                                    emit(VoiceEvent::Echo(String::new()));
+                                                                    continue;
+                                                                }
+                                                                let called = self.gate.judge(&text);
+                                                                let bare = match &called {
+                                                                    Called::Request(r) => r.as_str(),
+                                                                    _ => text.as_str(),
+                                                                };
+                                                                // A no counts at any time. A yes counts only for the question that was
+                                                                // already there when the person began to speak, only with the name or
+                                                                // as a whole phrase, and never when it may be his own voice.
+                                                                if let Some((b, q)) = self.confirms.as_ref().and_then(|b| Some((b, b.pending()?)))
+                                                                    && let Some(allow) = parse_confirm_answer(bare, &self.cfg.approve_words, &self.cfg.deny_words)
+                                                                {
+                                                                    if !allow {
+                                                                        if b.resolve(false) {
+                                                                            last_active = Some(Instant::now());
+                                                                            emit(VoiceEvent::Answered(false));
+                                                                        }
+                                                                        continue;
+                                                                    }
+                                                                    if ctx.just_spoke || is_piece_of(&text, &recent) {
+                                                                        emit(VoiceEvent::Echo(String::new()));
+                                                                        continue;
+                                                                    }
+                                                                    if ctx.asking != Some(q.id) {
+                                                                        emit(VoiceEvent::Ignored(String::new()));
+                                                                        continue;
+                                                                    }
+                                                                    let clear = matches!(called, Called::Request(_)) || is_full_yes(&text);
+                                                                    let by_voice = self.may_approve.as_ref().is_none_or(|f| f(&q));
+                                                                    if clear && by_voice {
+                                                                        if b.pending().is_some_and(|p| p.id == q.id) && b.resolve(true) {
+                                                                            last_active = Some(Instant::now());
+                                                                            emit(VoiceEvent::Answered(true));
+                                                                        }
+                                                                    } else if clear || nagged != Some(q.id) {
+                                                                        nagged = Some(q.id);
+                                                                        emit(if by_voice { VoiceEvent::NeedsName } else { VoiceEvent::NeedsButton });
+                                                                    } else {
+                                                                        emit(VoiceEvent::Ignored(String::new()));
+                                                                    }
+                                                                    continue;
+                                                                }
+                                    let live = session.clone().filter(|s| !s.state().is_terminal());
+                                                                let named = called != Called::No || sure;
+                                                                if let Some(cmd) = parse_command_with(bare, &self.cfg.cancel_words) {
+                                                                    // Without the name only what makes him do less: stop and pause.
+                                                                    let waiting = self.confirms.as_ref().filter(|b| b.pending().is_some());
+                                                                    let busy = live.is_some() || elsewhere || waiting.is_some();
+                                                                    let allowed = named || owner || ctx.follow_up || (busy && cmd != VoiceCommand::Resume);
+                                                                    if !allowed || (ctx.playing && !named) {
+                                                                        emit(VoiceEvent::Ignored(String::new()));
+                                                                        continue;
+                                                                    }
+                                                                    if let Some(b) = waiting.filter(|_| cmd == VoiceCommand::Stop) {
+                                                                        b.resolve(false);
+                                                                    }
+                                                                    if let Some(sp) = self.speaker.as_ref().filter(|sp| sp.is_speaking() && cmd != VoiceCommand::Resume) {
+                                                                        sp.stop();
+                                                                        emit(VoiceEvent::BargeIn);
+                                                                    }
+                                                                    if let Some(s) = &live {
+                                                                        match cmd {
+                                                                            VoiceCommand::Stop => s.stop("stopped by voice"),
+                                                                            VoiceCommand::Pause => s.pause(),
+                                                                            VoiceCommand::Resume => s.resume(),
+                                                                        }
+                                                                    }
+                                                                    last_active = Some(Instant::now());
+                                                                    emit(VoiceEvent::Command(cmd));
+                                                                    continue;
+                                                                }
+                                                                let request = match called {
+                                                                    Called::NameOnly => {
+                                                                        expected = true;
+                                                                        last_active = Some(Instant::now());
+                                                                        emit(VoiceEvent::Called);
+                                                                        continue;
+                                                                    }
+                                                                    Called::Request(r) if !is_courtesy(&r) && !is_noise(&r) => r,
+                                                                    Called::Request(_) => {
+                                                                        last_active = Some(Instant::now()); // "salamat, JV"
+                                                                        continue;
+                                                                    }
+                                                                    // The quick look heard the call; the better one only spelled the
+                                                                    // name in a way nobody knows.
+                                                                    Called::No if sure && !is_noise(&text) => {
+                                                                        match text.split_once(char::is_whitespace) {
+                                                                            Some((name, rest)) if self.gate.maybe(name) => rest.trim().to_string(),
+                                                                            _ => text,
+                                                                        }
+                                                                    }
+                                                                    Called::No
+                                                                        if ctx.follow_up
+                                                                            && !ctx.playing
+                                                                            && is_follow_up(&text)
+                                                                            && (ctx.expected || sounds_like_request(&text)) => text,
+                                                                    // "... to Ana, about the invoice": the rest of what is being done.
+                                                        Called::No
+                                                            if ctx.continues
+                                                                && live.is_some()
+                                                                && !ctx.playing
+                                                                && is_follow_up(&text) => text,
+                                                        // The person himself: no name needed for a request, a question, or the
+            // answer to one of his own.
+                                                                    Called::No
+                                                                        if owner
+                                                                            && !ctx.playing
+                                                                            && is_follow_up(&text)
+                                                                            && ((ctx.recent && ctx.expected) || sounds_like_request(&text)) => text,
+                                                                    Called::No => {
+                                                                        emit(VoiceEvent::Ignored(String::new()));
+                                                                        continue;
+                                                                    }
+                                                                };
+                                                                last_active = Some(Instant::now());
+                                                                expected = false;
+            taken = Some(Instant::now());
+                                                                emit(VoiceEvent::Transcript(request.clone()));
+                                                                if let Some(sp) = self.speaker.as_ref().filter(|sp| sp.is_speaking()) {
+                                                                    sp.stop();
+                                                                    emit(VoiceEvent::BargeIn);
+                                                                }
+                                                                if let Some(s) = live {
+                                                                    s.send_message(format!("Previous request: {}; correction: {request}", s.task()));
+                                                                    emit(VoiceEvent::Steered);
+                                                                } else if self.on_request.as_ref().is_some_and(|f| f(&request)) {
+                                                                    emit(VoiceEvent::Handled);
+                                                                } else {
+                                                                    let s = self.agent.start(request, self.start_opts.clone());
+                                                                    self.started(&s);
+                                                                    emit(VoiceEvent::SessionStarted { id: s.id(), early: false });
+                                                                    session = Some(s);
+                                                                }
+                                                            }
+                                                            Job::Partial(no, text) => {
+                                                                // Stale partials (older utterance, or after speech ended) are dropped.
+                                                                if no != utterance_no || no <= finished_no || is_noise(&text) {
+                                                                    continue;
+                                                                }
+                                                                if self.is_echo(&text) {
+                                                                    continue; // never start a task from our own voice
+                                                                }
+                                                                emit(VoiceEvent::Partial(text.clone()));
+                                                                let idle = session.as_ref().is_none_or(|s| s.state().is_terminal());
+                                                                // With filtering on, only first words that are clearly a request (called
+                                                                // by name, a command, "can you ...") may start a task early.
+                                                                let sure = !self.cfg.ignore_unaddressed
+                                                                    || HeuristicDecider::new(self.cfg.wake_words.clone()).judge(&text)
+                                                                        == Answer::Yes;
+                                                                if self.start_while_speaking
+                                                                    && self.on_request.is_none()
+                                                                    && sure
+                                                                    && idle
+                                                                    && early_text.is_none() && text.split_whitespace().count() >= 3 {
+                                                                    // A partial transcript may be the start of a longer request: never an instant command.
+                                                                    let opts = StartOptions { no_instant: true, ..self.start_opts.clone() };
+                                                                    let s = self.agent.start(text.clone(), opts);
+                                                                    self.started(&s);
+                                                                    emit(VoiceEvent::SessionStarted { id: s.id(), early: true });
+                                                                    early_text = Some(text);
+                                                                    last_active = Some(Instant::now());
+                                                                    session = Some(s);
+                                                                }
+                                                            }
+                                                            Job::Final(text) => {
+                                                                undecided = undecided.saturating_sub(1);
+                                                                if is_noise(&text) {
+                                                                    continue;
+                                                                }
+                                                                if self.is_echo(&text) {
+                                                                    emit(VoiceEvent::Echo(text));
+                                                                    continue;
+                                                                }
+                                                                emit(VoiceEvent::Transcript(text.clone()));
+                                                                // While a question is waiting, a bare "yes" / "no" answers it. It is
+                                                                // never also a task or a correction.
+                                                                if let Some(b) = self.confirms.as_ref().filter(|b| b.pending().is_some()) {
+                                                                    let said = parse_confirm_answer(
+                                                                        &text,
+                                                                        &self.cfg.approve_words,
+                                                                        &self.cfg.deny_words,
+                                                                    );
+                                                                    if said == Some(true)
+                                                                        && let Some(f) = &self.may_approve
+                                                                        && b.pending().is_some_and(|p| !f(&p))
+                                                                    {
+                                                                        emit(VoiceEvent::NeedsButton);
+                                                                        continue;
+                                                                    }
+                                                                    if let Some(allow) = said
+                                                                        && b.resolve(allow) {
+                                                                            emit(VoiceEvent::Answered(allow));
+                                                                            continue;
+                                                                        }
+                                                                }
+                                                                let live = session.clone().filter(|s| !s.state().is_terminal());
+                                                                let command = parse_command_with(&text, &self.cfg.cancel_words);
+                                                                if let (Some(cmd), Some(s)) = (command.clone(), live.as_ref()) {
+                                                                    match cmd {
+                                                                        VoiceCommand::Stop => s.stop("stopped by voice"),
+                                                                        VoiceCommand::Pause => s.pause(),
+                                                                        VoiceCommand::Resume => s.resume(),
+                                                                    }
+                                                                    emit(VoiceEvent::Command(cmd));
+                                                                    continue;
+                                                                }
+                                                                if let Some(cmd) = command {
+                                                                    if elsewhere {
+                                                                        emit(VoiceEvent::Command(cmd)); // the app's own task
+                                                                    }
+                                                                    continue; // a bare command with nothing running is not a task
+                                                                }
+                                                                // A task already started from these words was judged a request then.
+                                                                if self.cfg.ignore_unaddressed && early_text.is_none() {
+                                                                    let decider: Arc<dyn Decider> = self.decider.clone().unwrap_or_else(|| {
+                                                                        Arc::new(HeuristicDecider::new(self.cfg.wake_words.clone()))
+                                                                    });
+                                                                    let in_conversation = last_active.is_some_and(|t| t.elapsed() < follow_up);
+                                                                    let act = match decider.addressed_to_me(&text).await {
+                                                                        Answer::Yes => true,
+                                                                        Answer::No => false,
+                                                                        // Cannot tell: a follow-up to what we just did, or background talk.
+                                                                        Answer::Unsure => in_conversation,
+                                                                    };
+                                                                    if !act {
+                                                                        emit(VoiceEvent::Ignored(text));
+                                                                        continue;
+                                                                    }
+                                                                }
+                                                                last_active = Some(Instant::now());
+                                                                match (live, early_text.take()) {
+                                                                    (Some(s), Some(early)) => {
+                                                                        if early.trim() != text.trim() {
+                                                                            s.send_message(format!("The complete request (supersedes the partial one): {text}"));
+                                                                        }
+                                                                        emit(VoiceEvent::Steered);
+                                                                    }
+                                                                    (Some(s), None) => {
+                                                                        // A correction: keep what was asked, add what changed.
+                                                                        if let Some(sp) = &self.speaker {
+                                                                            sp.stop();
+                                                                        }
+                                                                        s.send_message(format!(
+                                                                            "Previous request: {}; correction: {text}",
+                                                                            s.task()
+                                                                        ));
+                                                                        emit(VoiceEvent::Steered);
+                                                                    }
+                                                                    (None, _) if self.on_request.as_ref().is_some_and(|f| f(&text)) => {
+                                                                        emit(VoiceEvent::Handled);
+                                                                    }
+                                                                    (None, _) => {
+                                                                        let s = self.agent.start(text, self.start_opts.clone());
+                                                                        self.started(&s);
+                                                                        emit(VoiceEvent::SessionStarted { id: s.id(), early: false });
+                                                                        session = Some(s);
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
         }
         session
     }
@@ -751,18 +950,70 @@ impl VoiceController {
     /// Find out, as cheaply as possible, whether an utterance concerns the assistant, and what it
     /// says if so.
     fn spawn_hear(&self, pcm: Pcm, ctx: Context, tx: mpsc::UnboundedSender<Job>) {
-        let (stt, gate, cancel) = (
+        let look = self.look(pcm, ctx, Arc::default());
+        tokio::spawn(async move {
+            let _ = tx.send(match look.await {
+                Ok(h) => Job::Heard(ctx, h),
+                Err(e) => Job::Failed(plain_error(&e), true),
+            });
+        });
+    }
+
+    /// [`Self::spawn_hear`] in a pause, before it is known whether the person is done.
+    fn spawn_look(
+        &self,
+        no: u64,
+        pcm: Pcm,
+        ctx: Context,
+        dropped: Arc<AtomicBool>,
+        tx: mpsc::UnboundedSender<Job>,
+    ) {
+        let look = self.look(pcm, ctx, dropped);
+        tokio::spawn(async move {
+            let _ = tx.send(match look.await {
+                Ok(h) => Job::Look(no, ctx, h),
+                Err(e) => Job::LookFailed(no, plain_error(&e)),
+            });
+        });
+    }
+
+    fn look(
+        &self,
+        pcm: Pcm,
+        ctx: Context,
+        dropped: Arc<AtomicBool>,
+    ) -> impl Future<Output = veilrig_core::Result<Heard>> + Send + 'static {
+        let (stt, gate, cancel, owner) = (
             self.stt.clone(),
             self.gate.clone(),
             self.cfg.cancel_words.clone(),
+            self.owner.clone(),
         );
-        tokio::spawn(async move {
-            let job = match hear(&*stt, &gate, &cancel, &pcm, ctx).await {
-                Ok(h) => Job::Heard(ctx, h),
-                Err(e) => Job::Failed(plain_error(&e), true),
-            };
-            let _ = tx.send(job);
-        });
+        async move { hear(&*stt, &gate, &cancel, &pcm, ctx, owner, &dropped).await }
+    }
+
+    /// A yes to a waiting question cannot be taken back, so there is time for "... no, wait".
+    fn approves(&self, text: &str) -> bool {
+        let called = self.gate.judge(text);
+        let bare = match &called {
+            Called::Request(r) => r.as_str(),
+            _ => text,
+        };
+        self.confirms
+            .as_ref()
+            .is_some_and(|b| b.pending().is_some())
+            && parse_confirm_answer(bare, &self.cfg.approve_words, &self.cfg.deny_words)
+                == Some(true)
+    }
+
+    /// How much silence shows that the person is done, given what they said.
+    fn wait_for(&self, h: &Heard) -> u32 {
+        match h {
+            Heard::Text { text, .. } if unfinished(text) || self.approves(text) => UNFINISHED_MS,
+            Heard::Text { .. } => DONE_MS.min(self.cfg.silence_ms),
+            // The name alone is often the start of a sentence, and so is what made no sense yet.
+            Heard::Called | Heard::NotMine => self.cfg.silence_ms,
+        }
     }
 
     fn spawn_interrupt(&self, no: u64, pcm: Pcm, tx: mpsc::UnboundedSender<Job>) {
@@ -808,6 +1059,27 @@ impl VoiceController {
     }
 }
 
+fn drop_look(early: &mut Option<Early>) {
+    if let Some(e) = early.take() {
+        e.dropped.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Does it stop in the middle of a thought ("open Chrome and", "buksan mo yung")?
+fn unfinished(text: &str) -> bool {
+    const MORE: &[&str] = &[
+        "and", "or", "but", "then", "the", "a", "an", "to", "of", "in", "on", "at", "for", "from",
+        "with", "my", "your", "is", "are", "because", "if", "so", "um", "uh", "at", "ang", "ng",
+        "sa", "si", "yung", "tapos", "kasi", "mga", "para", "pero", "kung", "saka", "o",
+    ];
+    let t = text.trim_end();
+    t.ends_with([',', '-', '\u{2026}'])
+        || t.ends_with("...")
+        || t.rsplit(|c: char| !c.is_alphanumeric())
+            .find(|w| !w.is_empty())
+            .is_some_and(|w| MORE.contains(&w.to_lowercase().as_str()))
+}
+
 /// The first `ms` of a clip.
 fn head(pcm: &Pcm, ms: usize) -> Pcm {
     let n = (pcm.sample_rate as usize * ms / 1000).min(pcm.samples.len());
@@ -839,12 +1111,24 @@ async fn hear(
     cancel: &[String],
     pcm: &Pcm,
     ctx: Context,
+    owner: Option<Owner>,
+    dropped: &AtomicBool,
 ) -> veilrig_core::Result<Heard> {
     if !stt.is_speech(pcm).await {
         return Ok(Heard::NotMine);
     }
+    let owner = match owner {
+        Some((id, print)) if !ctx.playing => {
+            let pcm = pcm.clone();
+            let speech = pcm.duration_ms().saturating_sub(300 + u64::from(PAUSE_MS));
+            tokio::task::spawn_blocking(move || print.is_mine(&*id, &pcm, speech))
+                .await
+                .unwrap_or(false)
+        }
+        _ => false,
+    };
     let long = pcm.duration_ms() > NAME_CHECK_MS as u64 + 1_000;
-    let name_needed = (!ctx.follow_up && ctx.asking.is_none()) || ctx.playing;
+    let name_needed = (!ctx.follow_up && ctx.asking.is_none() && !owner) || ctx.playing;
     let mut sure = false;
     if name_needed && (stt.quick() == Quick::Separate || (stt.quick() == Quick::Same && long)) {
         let first = if long {
@@ -868,11 +1152,14 @@ async fn hear(
             }
         }
     }
+    if dropped.load(Ordering::Relaxed) {
+        return Ok(Heard::NotMine);
+    }
     let text = stt.transcribe(pcm).await?;
     if is_noise(&text) {
         return Ok(Heard::NotMine);
     }
-    Ok(Heard::Text { text, sure })
+    Ok(Heard::Text { text, sure, owner })
 }
 
 /// A recogniser problem as a sentence for a person. The technical text goes to the log (it holds

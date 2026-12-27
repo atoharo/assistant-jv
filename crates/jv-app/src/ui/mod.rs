@@ -4,6 +4,7 @@
 //! (only the hologram, on top of other apps). `window.rs` owns that; the other files draw.
 
 mod docs;
+mod fade;
 mod geom;
 mod holo;
 mod main_screen;
@@ -57,6 +58,7 @@ pub struct App {
     input: String,
     holo: holo::Holo,
     orb: holo::Holo,
+    fades: fade::Fades,
     was: Before,
     /// The system asks for less motion.
     still: bool,
@@ -92,6 +94,7 @@ impl App {
             input: String::new(),
             holo: Default::default(),
             orb: Default::default(),
+            fades: Default::default(),
             was: Before {
                 running: false,
                 signing_in: view.account == Account::SigningIn,
@@ -162,21 +165,34 @@ impl App {
 
     /// Draw everything into `ui`, which is the whole window.
     pub fn screen(&mut self, ui: &mut Ui) {
-        match self.window.size() {
-            window::Size::Small => self.small_window(ui),
+        let size = self.window.size();
+        self.fades.begin(ui.input(|i| i.time), self.still);
+        let seen = self.fades.of("window", &format!("{size:?}"));
+        match size {
+            window::Size::Small => {
+                ui.multiply_opacity(seen);
+                self.small_window(ui)
+            }
             window::Size::Large => self.large_window(ui),
         }
-        ui.ctx().request_repaint_after(self.pace());
+        ui.ctx()
+            .request_repaint_after(self.pace(ui.input(|i| i.time)));
     }
 
     /// Time to the next frame: smooth while something happens, slow when idle. (A change in
     /// the backend, the mouse and the keyboard wake the window at once anyway.)
-    fn pace(&self) -> Duration {
+    fn pace(&self, now: f64) -> Duration {
+        let holo = match self.window.size() {
+            window::Size::Small => &self.orb,
+            window::Size::Large => &self.holo,
+        };
         let ms = match self.view.mode {
             _ if self.still => 1000,
-            Mode::Muted => 120,
-            Mode::Idle | Mode::Asking => 66,
-            _ => 18,
+            // Changes are drawn at the full rate of the screen, whatever the state.
+            _ if holo.busy(self.view.mode, now) || self.fades.busy() => 8,
+            Mode::Muted => 66,
+            Mode::Idle | Mode::Asking => 33,
+            _ => 8,
         };
         Duration::from_millis(ms)
     }

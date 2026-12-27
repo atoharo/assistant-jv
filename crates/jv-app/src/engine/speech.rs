@@ -42,6 +42,11 @@ impl Tts for Mouth {
             None => Ok(()),
         }
     }
+    fn prepare(&self, text: &str) {
+        if let Some(v) = self.get() {
+            v.prepare(text);
+        }
+    }
 }
 
 /// The words for a known problem. "Other" problems carry their own explanation.

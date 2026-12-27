@@ -1287,3 +1287,30 @@ async fn your_own_approve_words_count() {
     let (answer, ..) = say_while_asked("tamam", cfg, true).await;
     assert_eq!(answer, Some(true));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_answer_is_said_once_and_a_long_one_is_not_read_to_the_end() {
+    let said = |text: &'static str| async move {
+        let tts = MockTts::default();
+        let log = tts.said.clone();
+        let speaker = Arc::new(Speaker::new(Arc::new(tts), 60));
+        let (agent, _) = agent(vec![turn(vec![], text)]);
+        let s = agent.start("say something", Default::default());
+        announce_with(&speaker, &s, true);
+        s.wait().await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        log.lock().unwrap().clone()
+    };
+    assert_eq!(said("Done.").await, ["Done."]);
+    assert_eq!(
+        said(
+            "The first sentence is this one here. The second sentence is a bit longer than that. \
+             The third is never heard. Nor is the fourth."
+        )
+        .await,
+        [
+            "The first sentence is this one here.",
+            "The rest is on the screen."
+        ]
+    );
+}

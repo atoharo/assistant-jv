@@ -1,7 +1,7 @@
 //! Energy-based voice-activity detection with an adaptive noise floor.
 
 use std::collections::VecDeque;
-use veilrig_core::audio::{Pcm, SAMPLE_RATE};
+use veilrig_core::audio::{Pcm, SAMPLE_RATE, SpeechDetector};
 
 #[derive(Debug, Clone)]
 pub struct VadConfig {
@@ -19,6 +19,9 @@ pub struct VadConfig {
     pub max_utterance_ms: u32,
     /// Consecutive loud frames needed to start.
     pub start_frames: u32,
+    /// Report [`VadEvent::Pause`] after this much silence, before the utterance counts as over.
+    /// 0 = never.
+    pub pause_ms: u32,
 }
 
 impl Default for VadConfig {
@@ -32,6 +35,7 @@ impl Default for VadConfig {
             preroll_ms: 300,
             max_utterance_ms: 30_000,
             start_frames: 3,
+            pause_ms: 0,
         }
     }
 }
@@ -39,6 +43,10 @@ impl Default for VadConfig {
 #[derive(Debug, Clone, PartialEq)]
 pub enum VadEvent {
     SpeechStart,
+    /// The person stopped, maybe only to breathe: what was said so far.
+    Pause(Pcm),
+    /// They went on after a [`VadEvent::Pause`].
+    Resume,
     /// A complete utterance.
     End(Pcm),
 }
@@ -81,7 +89,18 @@ pub struct Vad {
     utterance: Vec<i16>,
     /// Loudness of the latest frames, to notice a fan or a hum that never pauses.
     recent: VecDeque<f32>,
+    /// Knows speech from other sound. Without it, everything loud counts.
+    detector: Option<SpeechDetector>,
+    /// How loud the person is in this utterance, and how loud it is now, both over a few frames:
+    /// soft syllables between loud ones are still the person.
+    voice_level: f32,
+    now_level: f32,
+    paused: bool,
 }
+
+/// Speech this much quieter than the person who is talking comes from further away: a television,
+/// people in the next room. About 18 dB.
+const FAR_AWAY: f32 = 0.125;
 
 /// Speech has gaps between syllables. Sound this long without any is a machine.
 const STEADY_MS: u32 = 5_000;
@@ -107,7 +126,28 @@ impl Vad {
             preroll: VecDeque::new(),
             utterance: vec![],
             recent: VecDeque::new(),
+            detector: None,
+            voice_level: 0.0,
+            now_level: 0.0,
+            paused: false,
         }
+    }
+
+    /// Let this decide what is speech, instead of loudness alone. Background sound then no longer
+    /// keeps an utterance open.
+    pub fn with_detector(mut self, d: Option<SpeechDetector>) -> Self {
+        self.detector = d;
+        self
+    }
+
+    /// Silence since the last speech of the utterance that is still open.
+    pub fn silent_ms(&self) -> u32 {
+        self.silent_frames * self.cfg.frame_ms
+    }
+
+    /// The utterance is over now: do not wait for the full silence.
+    pub fn finish(&mut self) {
+        self.reset();
     }
 
     pub fn is_speaking(&self) -> bool {
@@ -129,6 +169,8 @@ impl Vad {
         self.speaking = false;
         self.loud_run = 0;
         self.silent_frames = 0;
+        self.voice_level = 0.0;
+        self.paused = false;
     }
 
     /// Has the sound been one even noise for the last seconds? Then that is the room now.
@@ -165,41 +207,78 @@ impl Vad {
 
     fn frame(&mut self, frame: Vec<i16>, events: &mut Vec<VadEvent>) {
         let level = rms(&frame);
-        let loud = level > self.floor + self.cfg.threshold;
+        self.now_level += (level - self.now_level) * (self.cfg.frame_ms as f32 / 120.0).min(1.0);
+        let loud = match &mut self.detector {
+            // Any clear voice, also a soft one, but nothing that is only noise.
+            Some(d) => {
+                let voice = d(&frame);
+                let near = !self.speaking || self.now_level > FAR_AWAY * self.voice_level;
+                // As quiet as the room is silence, whatever the detector still thinks.
+                let audible = level > self.floor + 0.2 * self.cfg.threshold;
+                voice && near && audible
+            }
+            None => level > self.floor + self.cfg.threshold,
+        };
         if !self.speaking {
-            if !loud {
+            if !loud && self.detector.is_none() {
                 self.floor = 0.95 * self.floor + 0.05 * level;
             }
             let keep = (self.cfg.preroll_ms / self.cfg.frame_ms) as usize;
             self.preroll.push_back(frame);
             while self.preroll.len() > keep.max(1) + self.cfg.start_frames as usize {
-                self.preroll.pop_front();
+                // The detector needs a moment to notice speech, so the room is learned only from
+                // sound that is certainly older than that.
+                if let Some(old) = self.preroll.pop_front()
+                    && self.detector.is_some()
+                {
+                    self.floor = 0.95 * self.floor + 0.05 * rms(&old);
+                }
             }
             self.loud_run = if loud { self.loud_run + 1 } else { 0 };
             if self.loud_run >= self.cfg.start_frames {
                 self.speaking = true;
                 self.silent_frames = 0;
+                self.voice_level = self.now_level;
+                self.paused = false;
                 self.utterance = self.preroll.drain(..).flatten().collect();
                 events.push(VadEvent::SpeechStart);
             }
             return;
         }
         self.utterance.extend_from_slice(&frame);
-        if self.steady(level) {
+        if self.detector.is_none() && self.steady(level) {
             self.reset();
             self.floor = level;
             return;
         }
         if loud {
             self.silent_frames = 0;
+            // Follows the loud parts quickly and forgets them slowly (halves in about 3 s).
+            self.voice_level = self.now_level.max(0.995 * self.voice_level);
+            if std::mem::take(&mut self.paused) {
+                events.push(VadEvent::Resume);
+            }
         } else {
             self.silent_frames += 1;
+        }
+        if self.cfg.pause_ms > 0 && !self.paused && self.silent_ms() >= self.cfg.pause_ms {
+            let quiet = self.silent_frames as usize * self.frame_len;
+            let said = self.utterance.len().saturating_sub(quiet) as u64 * 1000
+                / u64::from(self.cfg.sample_rate);
+            if said >= u64::from(self.cfg.min_speech_ms) {
+                self.paused = true;
+                events.push(VadEvent::Pause(Pcm::new(
+                    self.cfg.sample_rate,
+                    self.utterance.clone(),
+                )));
+            }
         }
         let silence_limit = self.cfg.silence_ms / self.cfg.frame_ms;
         let too_long = self.utterance.len() as u64 * 1000 / self.cfg.sample_rate as u64
             >= self.cfg.max_utterance_ms as u64;
         if self.silent_frames >= silence_limit || too_long {
             self.speaking = false;
+            self.paused = false;
             self.loud_run = 0;
             self.recent.clear();
             let trailing = (self.silent_frames as usize * self.frame_len).min(self.utterance.len());
@@ -351,6 +430,62 @@ pub(crate) mod tests {
         v.reset();
         assert!(!v.is_speaking() && v.snapshot().is_none());
         assert!(v.push(&silence(1500)).is_empty());
+    }
+
+    /// Loud music goes on after the person stops. Loudness alone never sees the end.
+    #[test]
+    fn background_sound_does_not_keep_an_utterance_open() {
+        let music = |n: usize| {
+            (0..n)
+                .flat_map(|_| {
+                    let mut s = tone(200, 1800.0);
+                    s.extend(tone(120, 900.0));
+                    s
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut audio = silence(400);
+        audio.extend(tone(1000, 9000.0));
+        audio.extend(music(9));
+        let ends = |v: &mut Vad| {
+            v.push(&audio)
+                .iter()
+                .filter(|e| matches!(e, VadEvent::End(_)))
+                .count()
+        };
+        assert_eq!(ends(&mut Vad::new(VadConfig::default())), 0);
+        // The stand-in calls everything a voice, like a television: only the distance tells.
+        let far = || -> SpeechDetector { Box::new(|_| true) };
+        let mut v = Vad::new(VadConfig::default()).with_detector(Some(far()));
+        v.push(&tone(300, 0.0));
+        assert_eq!(
+            ends(&mut v),
+            0,
+            "nearly as loud as the person: cannot be told apart"
+        );
+        let voice: SpeechDetector = Box::new(|f| f.iter().any(|s| s.unsigned_abs() > 5000));
+        let mut v = Vad::new(VadConfig::default()).with_detector(Some(voice));
+        assert_eq!(ends(&mut v), 1);
+    }
+
+    #[test]
+    fn a_pause_is_reported_early_and_taken_back() {
+        let mut v = Vad::new(VadConfig {
+            pause_ms: 160,
+            ..Default::default()
+        });
+        let mut a = tone(600, 6000.0);
+        a.extend(silence(300));
+        let ev = v.push(&a);
+        assert!(
+            matches!(ev[..], [VadEvent::SpeechStart, VadEvent::Pause(_)]),
+            "{}",
+            ev.len()
+        );
+        assert!((280..=300).contains(&v.silent_ms()));
+        assert_eq!(v.push(&tone(400, 6000.0)), [VadEvent::Resume]);
+        let ev = v.push(&silence(1000));
+        assert!(matches!(ev[..], [VadEvent::Pause(_), VadEvent::End(_)]));
     }
 
     #[test]

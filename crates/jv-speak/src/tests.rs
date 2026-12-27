@@ -305,3 +305,36 @@ fn sounds_of_lines() {
         println!("{s}\n    {}", lexicon.sentence(&s));
     }
 }
+
+/// The gap between two texts is what makes an answer sound choppy.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_text_is_made_while_the_first_is_heard() {
+    let (v, calls, _) = hum(None, 200);
+    let t = Instant::now();
+    let ((), ()) = tokio::join!(async { v.say("Open it.").await.unwrap() }, async {
+        v.prepare("Close it.")
+    });
+    let first = t.elapsed();
+    let made: Vec<String> = lock(&calls).iter().map(|c| c.0.clone()).collect();
+    assert_eq!(made.len(), 2, "both were made in the meantime");
+    assert_ne!(made[0], made[1]);
+    let t = Instant::now();
+    v.say("Close it.").await.unwrap();
+    assert!(
+        t.elapsed() + Duration::from_millis(120) < first,
+        "{first:?}, then {:?}",
+        t.elapsed()
+    );
+    assert_eq!(lock(&calls).len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_also_drops_what_is_made_ahead() {
+    let (v, calls, _) = hum(None, 50);
+    let urgent = Asking::new(&v.inner.urgent);
+    v.prepare("Close it.");
+    v.stop();
+    drop(urgent);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(lock(&calls).is_empty());
+}

@@ -140,6 +140,9 @@ pub enum Quick {
     Separate,
 }
 
+/// Tells for each following piece of sound (16 kHz) whether someone is talking in it. Keeps state.
+pub type SpeechDetector = Box<dyn FnMut(&[i16]) -> bool + Send>;
+
 /// Speech-to-text.
 #[async_trait::async_trait]
 pub trait Stt: Send + Sync {
@@ -164,6 +167,11 @@ pub trait Stt: Send + Sync {
     async fn is_speech(&self, _pcm: &Pcm) -> bool {
         true
     }
+    /// A detector that follows the live microphone and tells speech from music, a fan or a street.
+    /// `None`: only loudness is available. Loads a small model: call it off the async threads.
+    fn detector(&self) -> Option<SpeechDetector> {
+        None
+    }
     /// Load models now, so the first request does not wait for them.
     async fn prepare(&self) -> Result<()> {
         Ok(())
@@ -176,6 +184,9 @@ pub trait Stt: Send + Sync {
 pub trait Tts: Send + Sync {
     fn name(&self) -> &str;
     async fn speak(&self, text: &str) -> Result<()>;
+    /// `text` will be spoken next: get it ready while something else is still heard, so that there
+    /// is no gap. Returns at once.
+    fn prepare(&self, _text: &str) {}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

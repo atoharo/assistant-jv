@@ -85,6 +85,15 @@ impl Default for Holo {
 }
 
 impl Holo {
+    /// Something still moves towards its new state, or follows a sound.
+    pub fn busy(&self, mode: Mode, now: f64) -> bool {
+        if self.last != Some(now) {
+            return false; // another page is shown
+        }
+        let m = mood(mode);
+        (self.bright - m[2]).abs() > 0.01 || (self.speed - m[1]).abs() > 0.02 || self.level > 0.17
+    }
+
     /// Draw into `rect`. `now` is seconds; with `still` nothing moves (reduced motion).
     pub fn paint(
         &mut self,
@@ -103,7 +112,7 @@ impl Holo {
         self.last = Some(now);
         let m = mood(mode);
         let ease = |rate: f32| if still { 1.0 } else { 1.0 - (-dt * rate).exp() };
-        let k = ease(4.3);
+        let k = ease(7.0);
         self.live += (m[0] - self.live) * k;
         self.speed += (m[1] - self.speed) * k;
         self.bright += (m[2] - self.bright) * k;
@@ -118,11 +127,14 @@ impl Holo {
         let breath = 0.45 + 0.55 * ((s * 5.1).sin() * (s * 2.3 + 1.0).sin()).abs();
         let loud = if voice {
             0.1 + 0.9 * level.clamp(0.0, 1.0)
+        } else if mode == Mode::Idle {
+            // It hears you before it knows that you mean it.
+            (breath * self.live).max(0.5 * level.clamp(0.0, 1.0))
         } else {
             breath * self.live
         };
         // Quick to rise, slower to fall: reads as speech and hides uneven measurements.
-        self.level += (loud - self.level) * ease(if loud > self.level { 22.0 } else { 8.0 });
+        self.level += (loud - self.level) * ease(if loud > self.level { 30.0 } else { 9.0 });
         let glow = if mode == Mode::Thinking && !still {
             self.bright * (0.92 + 0.16 * (s * 2.6).sin())
         } else {

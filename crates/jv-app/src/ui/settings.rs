@@ -201,6 +201,89 @@ impl App {
             slider(ui, &mut d.voice_volume, 0.0..=1.0, "Voice volume");
         });
         self.voice_files(ui);
+        self.known_voice(ui);
+    }
+
+    /// Learning the person's voice, so that the name can be left out.
+    fn known_voice(&mut self, ui: &mut Ui) {
+        ui.add_space(10.0);
+        title(ui, "Your voice");
+        let known = self.view.known_voice.clone();
+        let mut send = None;
+        match &known {
+            KnownVoice::Preparing => {
+                small(ui, "One moment. The first time I download 28 MB.");
+                if button(ui, "Cancel", Look::Ghost).clicked() {
+                    send = Some(Action::CancelLearnVoice);
+                }
+            }
+            KnownVoice::Reading {
+                sentence,
+                done,
+                of,
+                again,
+            } => {
+                small(
+                    ui,
+                    &format!(
+                        "Read this aloud in your normal voice ({} of {of}), then wait a moment:",
+                        done + 1
+                    ),
+                );
+                ui.label(RichText::new(*sentence).size(22.0).color(WHITE));
+                if *again {
+                    ui.label(coloured(
+                        "That was not clear. Please read it once more.",
+                        BODY,
+                        WARN,
+                    ));
+                }
+                progress(ui, *done as f32 / (*of).max(1) as f32, "Sentences");
+                if button(ui, "Cancel", Look::Ghost).clicked() {
+                    send = Some(Action::CancelLearnVoice);
+                }
+            }
+            KnownVoice::Yes => {
+                tick(
+                    ui,
+                    &mut self.edit.draft.name_free,
+                    "Answer my voice without my having to say your name",
+                );
+                small(
+                    ui,
+                    "Anything you say that sounds like a request counts, also to someone else in the \
+                     room or on a call. Turn my microphone off for those.",
+                );
+                ui.horizontal(|ui| {
+                    if button(ui, "Learn it again", Look::Ghost).clicked() {
+                        send = Some(Action::LearnVoice);
+                    }
+                    if button(ui, "Forget my voice", Look::Ghost).clicked() {
+                        send = Some(Action::ForgetVoice);
+                    }
+                });
+            }
+            KnownVoice::No | KnownVoice::Failed(_) => {
+                if let KnownVoice::Failed(why) = &known {
+                    ui.label(coloured(text::clean(why, 300), BODY, BAD));
+                }
+                row(
+                    ui,
+                    "Know my voice",
+                    "Read four sentences, and you no longer have to say my name. Your voice print \
+                     stays on this computer.",
+                    170.0,
+                    |ui| {
+                        if button(ui, "Learn my voice", Look::Main).clicked() {
+                            send = Some(Action::LearnVoice);
+                        }
+                    },
+                );
+            }
+        }
+        if let Some(a) = send {
+            self.act(a);
+        }
     }
 
     /// The download, for those who left it for later.

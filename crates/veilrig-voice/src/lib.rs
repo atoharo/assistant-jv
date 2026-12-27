@@ -16,6 +16,7 @@ pub mod sherpa;
 pub mod stt;
 pub mod tts;
 pub mod vad;
+pub mod voiceprint;
 
 pub use controller::{VoiceController, VoiceEvent};
 pub use local::{LocalStt, PackStt, Recognizer, engine_compiled};
@@ -30,3 +31,4 @@ pub use tts::{
     split_sentences,
 };
 pub use veilrig_core::audio::{VoiceCommand, parse_command};
+pub use voiceprint::{Learn, VoiceId, VoicePrint, learn};

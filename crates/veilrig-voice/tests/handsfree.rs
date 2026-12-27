@@ -826,3 +826,200 @@ fn the_voice_loop_can_be_spawned() {
         &|_, _| {},
     ));
 }
+
+/// Stands in for the voice model: how loud a clip gets is "who" it is.
+struct Loudness;
+impl veilrig_voice::VoiceId for Loudness {
+    fn embed(&self, p: &Pcm) -> Option<Vec<f32>> {
+        let top = p.samples.iter().map(|s| s.unsigned_abs()).max()?;
+        Some(if top > 5000 {
+            vec![1.0, 0.0]
+        } else {
+            vec![0.0, 1.0]
+        })
+    }
+}
+fn knows_me(c: VoiceController) -> VoiceController {
+    c.with_owner(
+        Arc::new(Loudness),
+        veilrig_voice::VoicePrint::new(&[vec![1.0, 0.0]]).unwrap(),
+    )
+}
+/// The same as [`say`], in another person's "voice".
+fn stranger(ms: u32) -> Vec<i16> {
+    say(ms).iter().map(|s| s / 2).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_known_voice_needs_no_name_and_others_still_do() {
+    for (audio, text, works) in [
+        (say(1500), "open the browser please", true),
+        (say(1500), "ano ang schedule ko bukas?", true),
+        (stranger(1500), "open the browser please", false),
+        (stranger(1500), "JV, open the browser", true),
+        // Talk that is no request, with nothing going on before it.
+        (say(1500), "I told her about the trip", false),
+        (say(1500), "the weather was nice yesterday", false),
+    ] {
+        let (ag, _) = agent(1);
+        let c = VoiceController::new(ag, Script::same(&[text]), cfg());
+        let o = run(knows_me(c), vec![(audio, 0)]).await;
+        assert_eq!(o.session.is_some(), works, "{text}: {:?}", o.events);
+        if !works {
+            assert!(!format!("{:?}", o.events).contains(text), "no trace");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_known_voice_does_not_make_a_bare_yes_enough() {
+    let (ag, _) = agent(1);
+    let b = Arc::new(ConfirmBroker::new(Duration::from_secs(3)));
+    let asking = b.clone();
+    let q = std::thread::spawn(move || asking.confirm(&Action::ClipboardGet, "send it?"));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let c = VoiceController::new(ag, Script::same(&["yes"]), cfg()).with_confirms(b);
+    let o = run(knows_me(c), vec![(say(800), 100)]).await;
+    assert!(o.events.contains(&VoiceEvent::NeedsName), "{:?}", o.events);
+    assert!(!q.join().unwrap());
+}
+
+/// Real time: how long after the last word the request is acted on.
+async fn wait_after_speech(text: &'static str) -> Duration {
+    let (ag, _) = agent(1);
+    let c = VoiceController::new(ag, Script::same(&[text]), cfg());
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (etx, mut erx) = mpsc::unbounded_channel();
+    let feed = tokio::spawn(async move {
+        let mut a = silence(200);
+        a.extend(tone(900));
+        for f in a.chunks(320) {
+            let _ = tx.send(f.to_vec());
+        }
+        let done = std::time::Instant::now();
+        let start = tokio::time::Instant::now();
+        for i in 1..100u32 {
+            tokio::time::sleep_until(start + Duration::from_millis(20) * i).await;
+            let _ = tx.send(vec![1; 320]);
+        }
+        done
+    });
+    let heard = tokio::spawn(async move {
+        while let Some(e) = erx.recv().await {
+            if matches!(e, VoiceEvent::Transcript(_)) {
+                return std::time::Instant::now();
+            }
+        }
+        panic!("nothing heard");
+    });
+    c.run(rx, etx).await;
+    heard.await.unwrap() - feed.await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_request_does_not_wait_but_an_unfinished_one_does() {
+    let quick = wait_after_speech("JV, open Chrome.").await;
+    assert!(quick < Duration::from_millis(600), "{quick:?}");
+    let slow = wait_after_speech("JV, open Chrome and").await;
+    assert!(slow > Duration::from_millis(1000), "{slow:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_breath_in_the_middle_does_not_cut_or_repeat_the_request() {
+    let (ag, _) = agent(1);
+    let mut a = silence(300);
+    a.extend(tone(700));
+    a.extend(silence(220));
+    a.extend(tone(700));
+    a.extend(silence(900));
+    let stt = Script::new(&[
+        ("JV, open", "JV, open"),
+        ("JV, open Chrome", "JV, open Chrome"),
+    ]);
+    let o = run(VoiceController::new(ag, stt, cfg()), vec![(a, 200)]).await;
+    assert_eq!(o.requests(), ["open Chrome"], "{:?}", o.events);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_look_is_announced_only_when_it_is_probably_for_him() {
+    struct Slow(Arc<Script>);
+    #[async_trait::async_trait]
+    impl Stt for Slow {
+        fn name(&self) -> &str {
+            "slow"
+        }
+        async fn transcribe(&self, p: &Pcm) -> veilrig_core::Result<String> {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            self.0.transcribe(p).await
+        }
+        fn quick(&self) -> Quick {
+            Quick::Separate
+        }
+        async fn transcribe_quick(&self, p: &Pcm) -> veilrig_core::Result<String> {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            self.0.transcribe_quick(p).await
+        }
+        async fn is_speech(&self, p: &Pcm) -> bool {
+            self.0.is_speech(p).await
+        }
+    }
+    let (ag, _) = agent(2);
+    let stt = Arc::new(Slow(Script::same(&["JV", "open Chrome"])));
+    // Ending right after the words: the rest comes at the speed of a real microphone.
+    let clip = |ms| {
+        let mut a = silence(200);
+        a.extend(tone(ms));
+        a
+    };
+    let o = run(
+        VoiceController::new(ag, stt, cfg()),
+        vec![(clip(600), 1500), (clip(900), 1500)],
+    )
+    .await;
+    let at = |want: &VoiceEvent| o.events.iter().position(|e| e == want);
+    let told = at(&VoiceEvent::Understanding).expect("announced");
+    assert!(
+        told > at(&VoiceEvent::Called).unwrap(),
+        "not before the call"
+    );
+    assert_eq!(o.requests(), ["open Chrome"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_request_the_known_voice_may_chat_without_being_taken_at_its_word() {
+    let (ag, _) = agent(3);
+    let c = VoiceConfig {
+        follow_up_secs: 0,
+        ..cfg()
+    };
+    let stt = Script::same(&["open the browser please", "the weather was nice yesterday"]);
+    let o = run(
+        knows_me(VoiceController::new(ag, stt, c)),
+        vec![(say(1500), 1800), (say(1500), 200)],
+    )
+    .await;
+    assert_eq!(o.requests(), ["open the browser please"], "{:?}", o.events);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_leaves_time_to_take_it_back() {
+    let (ag, _) = agent(1);
+    let b = Arc::new(ConfirmBroker::new(Duration::from_secs(3)));
+    let asking = b.clone();
+    let q = std::thread::spawn(move || asking.confirm(&Action::ClipboardGet, "send it?"));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut a = silence(300);
+    a.extend(tone(700));
+    a.extend(silence(600)); // "yes, send it ... no, wait"
+    a.extend(tone(700));
+    a.extend(silence(1300));
+    let stt = Script::same(&["JV, yes, send it", "JV, yes, send it, no wait"]);
+    let c = VoiceController::new(ag, stt, cfg()).with_confirms(b);
+    let o = run(c, vec![(a, 200)]).await;
+    assert!(
+        !o.events.contains(&VoiceEvent::Answered(true)),
+        "{:?}",
+        o.events
+    );
+    assert!(!q.join().unwrap());
+}

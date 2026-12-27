@@ -98,6 +98,8 @@ struct Inner {
     asked: AtomicU32,
     /// The last [`Voice`] is gone.
     closing: AtomicBool,
+    /// Sentences somebody is waiting for now; what is only made ahead comes after them.
+    urgent: AtomicU32,
     /// Goes up with every `stop`.
     stops: AtomicU64,
     /// Calls to `say` that are speaking or waiting, with the `stops` they started at.
@@ -258,6 +260,7 @@ impl Voice {
             cache: Mutex::default(),
             asked: AtomicU32::new(0),
             closing: AtomicBool::new(false),
+            urgent: AtomicU32::new(0),
             stops: AtomicU64::new(0),
             active: Mutex::default(),
             turn: tokio::sync::Mutex::new(()),
@@ -342,6 +345,31 @@ impl Voice {
         Ok(out)
     }
 
+    /// Make `text` in the background, so that saying it right after something else leaves no gap.
+    /// Forgotten when everything is stopped.
+    pub fn prepare(&self, text: &str) {
+        let (inner, text) = (self.inner.clone(), text.to_string());
+        let start = inner.stops.load(Ordering::SeqCst);
+        let work = move || {
+            let wanted = || !inner.stopped_since(start) && !inner.closing.load(Ordering::SeqCst);
+            for s in inner.sentences(&text) {
+                while inner.urgent.load(Ordering::SeqCst) > 0 && wanted() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if !wanted() || inner.make(&s, &SPEEDS, &wanted).is_err() {
+                    return;
+                }
+            }
+        };
+        let mut threads = lock(&self.background.threads);
+        threads.retain(|t| !t.is_finished());
+        threads.extend(
+            std::thread::Builder::new()
+                .name("jv-ahead".into())
+                .spawn(work),
+        );
+    }
+
     /// Speak `text`; returns when it has been heard or was stopped. A second call waits for the
     /// first. Dropping the future stops this speech.
     pub async fn say(&self, text: &str) -> Result<()> {
@@ -349,6 +377,7 @@ impl Voice {
         let _asking = Asking::new(&inner.asked);
         let start = inner.stops.load(Ordering::SeqCst);
         lock(&inner.active).push(start);
+        let hurry = Asking::new(&inner.urgent);
         let mut guard = Speech {
             inner,
             start,
@@ -388,6 +417,7 @@ impl Voice {
         tokio::select! {
             r = &mut played => r,
             made = maker => {
+                drop(hurry); // all of it is made: the next text may be prepared
                 if let Err(e) = made.context("The voice stopped unexpectedly. Please try again.")? {
                     // What was already queued is still heard to its end.
                     inner.player.complete(job);

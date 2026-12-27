@@ -436,28 +436,48 @@ pub fn announce_with(speaker: &Arc<Speaker>, session: &veilrig_agent::Session, n
     tokio::spawn(async move {
         let mut buf = SentenceBuffer::default();
         let mut narrated = String::new();
+        // A long answer is not read to the end: it is on the screen, and he cannot be interrupted
+        // by voice while he talks.
+        let (mut said, mut cut) = (0usize, false);
+        let voice = speaker.clone();
+        let mut aloud = move |s: String| {
+            if cut {
+                return;
+            }
+            if said > 0 && said + s.chars().count() > voice.max_chars {
+                cut = true;
+                voice.enqueue("The rest is on the screen.");
+                return;
+            }
+            said += s.chars().count();
+            voice.enqueue(&s);
+        };
         let mut handle = |e: &Event| match e {
             Event::Thinking { text } if narrate => {
                 narrated.push_str(text);
                 for s in buf.push(text) {
-                    speaker.enqueue(&s);
+                    aloud(s);
                 }
                 false
             }
             Event::ActionStarted { .. } if narrate => {
                 // A new step starts a new thought: speak what is left of the last one.
                 for s in buf.finish() {
-                    speaker.enqueue(&s);
+                    aloud(s);
                 }
                 false
             }
             Event::Finished { summary } => {
                 if narrate {
                     for s in buf.finish() {
-                        speaker.enqueue(&s);
+                        aloud(s);
                     }
-                    if veilrig_core::audio::echo_overlap(summary, &narrated) < 0.9 {
-                        speaker.enqueue_text(summary);
+                    if veilrig_core::audio::echo_overlap(summary, &narrated) < 0.9
+                        && !veilrig_core::audio::is_piece_of(summary, &narrated)
+                    {
+                        for s in split_sentences(summary) {
+                            aloud(s);
+                        }
                     }
                 } else {
                     // After what is being said, not over it.
@@ -469,7 +489,15 @@ pub fn announce_with(speaker: &Arc<Speaker>, session: &veilrig_agent::Session, n
                 speaker.enqueue_text(&format!("Something went wrong. {message}"));
                 true
             }
-            Event::Stopped { .. } => true,
+            // The person corrected something: the half sentence is not finished.
+            Event::UserMessage { .. } => {
+                buf = SentenceBuffer::default();
+                false
+            }
+            Event::Stopped { .. } => {
+                speaker.stop(); // also what was queued while it was being stopped
+                true
+            }
             _ => false,
         };
         for e in &past {
@@ -569,18 +597,25 @@ impl Speaker {
     }
 
     fn push_locked(&self, core: &mut Core, sentences: Vec<String>) {
+        let was_empty = core.queue.is_empty();
         core.queue
             .extend(sentences.into_iter().filter(|s| !s.is_empty()));
-        if core.running || core.queue.is_empty() {
+        let Some(next) = core.queue.front() else {
+            return;
+        };
+        if core.running {
+            if was_empty {
+                self.tts.prepare(next); // the text goes on while the sentence before is heard
+            }
             return;
         }
         core.running = true;
         let (tts, state, on_error) = (self.tts.clone(), self.core.clone(), self.on_error.clone());
         core.worker = Some(tokio::spawn(async move {
             loop {
-                let next = {
+                let (next, then) = {
                     let mut c = state.lock().unwrap();
-                    match c.queue.pop_front() {
+                    let next = match c.queue.pop_front() {
                         Some(s) => {
                             c.recent.push_back((s.clone(), Instant::now()));
                             while c.recent.len() > 12 {
@@ -592,9 +627,16 @@ impl Speaker {
                             c.running = false;
                             return;
                         }
-                    }
+                    };
+                    (next, c.queue.front().cloned())
                 };
-                if let Err(e) = tts.speak(&next).await {
+                // Speaking is started first, so that it is not kept waiting by the one after it.
+                let (spoken, ()) = tokio::join!(biased; tts.speak(&next), async {
+                    if let Some(t) = &then {
+                        tts.prepare(t);
+                    }
+                });
+                if let Err(e) = spoken {
                     on_error(e.to_string());
                 }
                 if let Some(last) = state.lock().unwrap().recent.back_mut() {

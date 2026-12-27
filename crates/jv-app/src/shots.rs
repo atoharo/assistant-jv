@@ -229,6 +229,13 @@ fn scenes() -> Vec<(&'static str, View, &'static str)> {
         }), ""),
         ("setup-new-terms", set(&|v| v.settings.terms_accepted = "2020-01-01".into()), ""),
         ("settings-names", r(), "s0"),
+        ("settings-voice-reading", set(&|v| v.known_voice = KnownVoice::Reading {
+            sentence: "Good morning. Please open my calendar and tell me the plan for today.",
+            done: 1,
+            of: 4,
+            again: true,
+        }), "s0"),
+        ("settings-voice-known", set(&|v| v.known_voice = KnownVoice::Yes), "s0"),
         ("settings-window", set(&|v| v.settings.small_pos = Some((9.0, 9.0))), "s1"),
         ("settings-blocked", r(), "s2"),
         ("settings-connections", set(&|v| {

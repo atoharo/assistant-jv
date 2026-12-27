@@ -5,7 +5,8 @@ use crate::local::{Loader, Recognizer};
 use crate::models::{Family, ModelSpec};
 use sherpa_onnx::{
     OfflineMoonshineModelConfig, OfflineRecognizer, OfflineRecognizerConfig,
-    OfflineWhisperModelConfig, SileroVadModelConfig, VadModelConfig, VoiceActivityDetector,
+    OfflineWhisperModelConfig, SileroVadModelConfig, SpeakerEmbeddingExtractor,
+    SpeakerEmbeddingExtractorConfig, VadModelConfig, VoiceActivityDetector,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -145,28 +146,74 @@ pub fn loader() -> Loader {
     })
 }
 
+/// Silero following the live microphone.
+pub fn live_detector(model: &Path) -> Option<veilrig_core::audio::SpeechDetector> {
+    // Quick to say that speech ended: the caller counts the silence itself.
+    let vad = VoiceActivityDetector::create(&silero(model, 0.55, 0.06, 0.06)?, 32.0)?;
+    Some(Box::new(move |samples| {
+        let f: Vec<f32> = samples.iter().map(|s| *s as f32 / 32768.0).collect();
+        vad.accept_waveform(&f);
+        while !vad.is_empty() {
+            vad.pop();
+        }
+        vad.detected()
+    }))
+}
+
+fn silero(model: &Path, threshold: f32, silence: f32, speech: f32) -> Option<VadModelConfig> {
+    model.is_file().then(|| VadModelConfig {
+        silero_vad: SileroVadModelConfig {
+            model: Some(model.to_string_lossy().into_owned()),
+            threshold,
+            min_silence_duration: silence,
+            min_speech_duration: speech,
+            window_size: 512,
+            max_speech_duration: 30.0,
+        },
+        sample_rate: 16_000,
+        num_threads: 1,
+        ..Default::default()
+    })
+}
+
+/// CAM++: turns a clip into numbers that are alike for the same person.
+pub struct SpeakerModel(SpeakerEmbeddingExtractor);
+
+impl SpeakerModel {
+    pub fn load(model: &Path) -> Option<Self> {
+        if !model.is_file() {
+            return None;
+        }
+        SpeakerEmbeddingExtractor::create(&SpeakerEmbeddingExtractorConfig {
+            model: Some(model.to_string_lossy().into_owned()),
+            num_threads: 2,
+            ..Default::default()
+        })
+        .map(Self)
+    }
+}
+
+impl crate::voiceprint::VoiceId for SpeakerModel {
+    fn embed(&self, pcm: &veilrig_core::audio::Pcm) -> Option<Vec<f32>> {
+        let pcm = pcm.resample(16_000);
+        let f: Vec<f32> = pcm.samples.iter().map(|s| *s as f32 / 32768.0).collect();
+        let stream = self.0.create_stream()?;
+        stream.accept_waveform(16_000, &f);
+        stream.input_finished();
+        self.0
+            .is_ready(&stream)
+            .then(|| self.0.compute(&stream))
+            .flatten()
+    }
+}
+
 /// Silero VAD over a whole clip.
 pub struct Silero(VoiceActivityDetector);
 
 impl Silero {
     pub fn load(model: &Path) -> Option<Self> {
-        if !model.is_file() {
-            return None;
-        }
-        let cfg = VadModelConfig {
-            silero_vad: SileroVadModelConfig {
-                model: Some(model.to_string_lossy().into_owned()),
-                // Generous: missing a request is worse than one recognition too many.
-                threshold: 0.35,
-                min_silence_duration: 0.15,
-                min_speech_duration: 0.1,
-                window_size: 512,
-                max_speech_duration: 30.0,
-            },
-            sample_rate: 16_000,
-            num_threads: 1,
-            ..Default::default()
-        };
+        // Generous: missing a request is worse than one recognition too many.
+        let cfg = silero(model, 0.35, 0.15, 0.1)?;
         VoiceActivityDetector::create(&cfg, 32.0).map(Self)
     }
 

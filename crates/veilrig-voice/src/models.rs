@@ -276,6 +276,29 @@ pub fn vad_model() -> ModelSpec {
     }
 }
 
+/// Tells voices apart ([`crate::voiceprint`]). Downloaded only when the person asks for that.
+pub fn speaker_model() -> ModelSpec {
+    ModelSpec {
+        id: "speaker-campplus".into(),
+        title: "CAM++ voice recognition".into(),
+        // Not a recogniser either, see `vad_model`.
+        family: Family::Whisper,
+        languages: vec!["*".into()],
+        repo: "k2-fsa/sherpa-onnx".into(),
+        revision: "speaker-recongition-models".into(), // spelled like that there
+        licence: "Apache-2.0".into(),
+        licence_url: "https://github.com/modelscope/3D-Speaker/blob/main/LICENSE".into(),
+        note: "Tells who is talking.".into(),
+        files: vec![ModelFile {
+            name: "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx".into(),
+            role: "speaker".into(),
+            size: 28281165,
+            sha256: "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b".into(),
+        }],
+        base_url: GITHUB_BASE.replace("asr-models", "speaker-recongition-models"),
+    }
+}
+
 impl ModelSpec {
     pub fn total_bytes(&self) -> u64 {
         self.files.iter().map(|f| f.size).sum()

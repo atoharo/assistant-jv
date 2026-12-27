@@ -14,6 +14,15 @@ use veilrig_core::model::ModelProvider;
 use veilrig_core::tools::DEFAULT_SYSTEM_PROMPT;
 use veilrig_voice::{VoiceCommand, VoiceController, VoiceEvent, mic::Mic, pack};
 
+/// What was said during a task, so that nothing is said twice.
+#[derive(Default)]
+pub(super) struct Said {
+    /// The last step that was announced.
+    step: String,
+    /// What ChatGPT wrote since the last step.
+    now: String,
+}
+
 pub struct Listening {
     task: JoinHandle<()>,
     events: JoinHandle<()>,
@@ -30,7 +39,7 @@ impl Engine {
         self.gpt.provider((!m.is_empty()).then_some(m))
     }
 
-    fn config(&self) -> Config {
+    pub(super) fn config(&self) -> Config {
         let s = self.settings();
         let mut c = Config::default();
         // The provider is handed over directly; this only keeps the engine from looking for keys.
@@ -61,6 +70,8 @@ impl Engine {
         v.ignore_unaddressed = true;
         v.wake_words = vec![s.assistant_name.clone()];
         v.barge_in = BargeIn::Off;
+        // He starts to answer while ChatGPT is still writing.
+        v.narrate = true;
         v.speak = true;
         c
     }
@@ -90,6 +101,10 @@ impl Engine {
         let text: String = text.trim().chars().take(4000).collect();
         if text.is_empty() {
             return;
+        }
+        // His answer would be heard as the voice that is being learned.
+        if self.is_learning() {
+            self.cancel_learning();
         }
         if let Some(s) = self.live_session() {
             s.send_message(text);
@@ -147,7 +162,7 @@ impl Engine {
         *self.current.lock().unwrap() = Some(session.clone());
         if announce {
             let _g = self.rt.enter();
-            veilrig_voice::announce(&self.speaker, session);
+            veilrig_voice::announce_with(&self.speaker, session, true);
         }
         self.edit(|l| {
             l.line = "Right away.".into();
@@ -164,7 +179,7 @@ impl Engine {
         let id = session.id();
         let (past, mut rx) = session.subscribe();
         self.rt.spawn(async move {
-            let mut last_said = String::new();
+            let mut last_said = Said::default();
             let mut done = false;
             for e in past {
                 done |= me.event(&e, &mut last_said);
@@ -189,7 +204,7 @@ impl Engine {
     }
 
     /// Returns true when the task has ended.
-    fn event(&self, e: &Event, last_said: &mut String) -> bool {
+    fn event(&self, e: &Event, said: &mut Said) -> bool {
         match e {
             Event::State { state } => {
                 match state {
@@ -209,10 +224,24 @@ impl Engine {
                 }
                 return state.is_terminal();
             }
-            Event::UserMessage { text } => self.edit(|l| {
-                l.sub = short(text, 160);
-                l.thinking = true;
-            }),
+            // The answer appears as it is written, like it is spoken.
+            Event::Thinking { text } => {
+                said.now.push_str(text);
+                let words = short(&said.now, 400);
+                if !words.is_empty() {
+                    self.edit(|l| {
+                        l.sub = words;
+                        l.thinking = false;
+                    });
+                }
+            }
+            Event::UserMessage { text } => {
+                said.now.clear();
+                self.edit(|l| {
+                    l.sub = short(text, 160);
+                    l.thinking = true;
+                })
+            }
             Event::ActionStarted { action, .. } => {
                 let shown = match action {
                     veilrig_core::action::Action::ExtraTool { what, .. } => Some(what.clone()),
@@ -225,8 +254,10 @@ impl Engine {
                     self.edit(|l| l.thinking = false);
                 }
                 // He says what he is doing, once per step that matters.
-                if let Some(t) = words::spoken(action).filter(|t| t != last_said) {
-                    *last_said = t.clone();
+                // Not when ChatGPT has just said it in its own words.
+                let told = !std::mem::take(&mut said.now).trim().is_empty();
+                if let Some(t) = words::spoken(action).filter(|t| !told && *t != said.step) {
+                    said.step = t.clone();
                     self.say_next(&t);
                 }
             }
@@ -276,7 +307,7 @@ impl Engine {
                 });
                 self.fail(message);
             }
-            Event::Thinking { .. } | Event::Frame { .. } => {}
+            Event::Frame { .. } => {}
         }
         false
     }
@@ -307,6 +338,8 @@ impl Engine {
             item(
                 if l.muted {
                     "Microphone is off".into()
+                } else if listening && s.name_free && l.known_voice == KnownVoice::Yes {
+                    "Listening for your voice".into()
                 } else if listening {
                     format!("Listening for \"{}\"", s.assistant_name)
                 } else {
@@ -372,6 +405,7 @@ impl Engine {
                 && self.agreed()
                 && self.settings().setup_done
                 && !self.live.lock().unwrap().muted
+                && !self.is_learning()
         };
         let _one = self.starting.lock().await;
         if !current() {
@@ -405,6 +439,13 @@ impl Engine {
                 }
             }
         };
+        let owner = {
+            let me = self.arc();
+            tokio::task::spawn_blocking(move || me.owner())
+                .await
+                .ok()
+                .flatten()
+        };
         if !current() {
             return;
         }
@@ -417,7 +458,11 @@ impl Engine {
             }
         };
         let (hook, mine, busy) = (self.me.clone(), self.me.clone(), self.me.clone());
-        let controller = VoiceController::new(agent, stt, cfg)
+        let mut controller = VoiceController::new(agent, stt, cfg);
+        if let Some((id, print)) = owner {
+            controller = controller.with_owner(id, print);
+        }
+        let controller = controller
             .with_speaker(self.speaker.clone())
             .with_confirms(self.confirms.clone())
             .busy_when(move || busy.upgrade().is_some_and(|e| e.is_running()))
@@ -490,8 +535,20 @@ impl Engine {
     }
 
     pub(super) fn heard(&self, e: VoiceEvent) {
+        if !matches!(e, VoiceEvent::SpeechStart | VoiceEvent::Understanding) {
+            self.live.lock().unwrap().understanding = false;
+        }
         match e {
-            VoiceEvent::SpeechStart => {}
+            // Nobody knows yet to whom, so no word of it is shown; the hologram moves with the sound.
+            VoiceEvent::SpeechStart => self.edit(|l| {
+                if std::mem::take(&mut l.understanding) {
+                    l.hearing = true;
+                }
+            }),
+            VoiceEvent::Understanding => self.edit(|l| {
+                l.understanding = true;
+                l.hearing = false;
+            }),
             VoiceEvent::Called => {
                 self.edit(|l| {
                     l.hearing = true;

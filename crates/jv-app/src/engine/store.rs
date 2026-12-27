@@ -3,6 +3,7 @@
 use crate::contract::Settings;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use veilrig_voice::VoicePrint;
 
 /// Every file of the app lives here.
 pub fn app_dir() -> PathBuf {
@@ -65,8 +66,30 @@ pub fn load(dir: &Path) -> Settings {
 }
 
 pub fn save(dir: &Path, s: &Settings) -> std::io::Result<()> {
+    write_private(dir, "settings.json", &serde_json::to_vec_pretty(s)?)
+}
+
+const VOICE: &str = "my-voice.json";
+
+pub fn load_voice(dir: &Path) -> Option<VoicePrint> {
+    serde_json::from_slice(&std::fs::read(dir.join(VOICE)).ok()?).ok()
+}
+
+pub fn save_voice(dir: &Path, v: &VoicePrint) -> std::io::Result<()> {
+    write_private(dir, VOICE, &serde_json::to_vec(v)?)
+}
+
+pub fn forget_voice(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(dir.join(VOICE)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Written whole or not at all, and only this person can read it.
+fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     private_dir(dir)?;
-    let tmp = dir.join(format!("settings.{}.tmp", std::process::id()));
+    let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
     {
         let mut o = std::fs::OpenOptions::new();
         o.write(true).create(true).truncate(true);
@@ -76,10 +99,10 @@ pub fn save(dir: &Path, s: &Settings) -> std::io::Result<()> {
             o.mode(0o600);
         }
         let mut f = o.open(&tmp)?;
-        f.write_all(serde_json::to_string_pretty(s)?.as_bytes())?;
+        f.write_all(bytes)?;
         f.sync_all()?;
     }
-    std::fs::rename(&tmp, file(dir))
+    std::fs::rename(&tmp, dir.join(name))
 }
 
 /// Bring values a person (or an older version) may have written into their allowed ranges.
@@ -121,6 +144,27 @@ pub fn tidy(mut s: Settings) -> Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_voice_print_is_private_and_can_be_forgotten() {
+        let d = dir();
+        assert!(load_voice(&d).is_none());
+        let v = VoicePrint::new(&[vec![1.0, 2.0]]).unwrap();
+        save_voice(&d, &v).unwrap();
+        assert_eq!(load_voice(&d), Some(v));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(d.join(VOICE))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        forget_voice(&d).unwrap();
+        forget_voice(&d).unwrap();
+        assert!(load_voice(&d).is_none());
+    }
 
     fn dir() -> PathBuf {
         let d = std::env::temp_dir().join(format!("jv-store-{}", uuid::Uuid::new_v4()));

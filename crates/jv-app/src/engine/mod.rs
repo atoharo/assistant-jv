@@ -9,6 +9,7 @@ mod run;
 mod speech;
 mod store;
 mod update;
+mod voice;
 mod words;
 
 use crate::contract::*;
@@ -42,11 +43,14 @@ struct Live {
     muted: bool,
     /// The person is talking right now.
     hearing: bool,
+    /// They stopped, and it is being worked out what they said.
+    understanding: bool,
     /// Between a request and the first action, or while something loads.
     thinking: bool,
     account: Option<Account>,
     models: Vec<ModelChoice>,
     speech: Download,
+    known_voice: KnownVoice,
     busy_connections: Vec<String>,
     /// `problem` is about the microphone, and goes away when listening works.
     listening_problem: bool,
@@ -79,6 +83,8 @@ pub struct Engine {
     listening: Mutex<Option<Listening>>,
     kill: Mutex<Option<KillSwitch>>,
     signing_in: Mutex<Option<JoinHandle<()>>>,
+    /// The microphone is used to learn the voice; ordinary listening waits.
+    learning: Mutex<Option<JoinHandle<()>>>,
     downloading: AtomicBool,
     /// Loaded once per start: greeting, briefing.
     greeted: AtomicBool,
@@ -144,6 +150,7 @@ impl Engine {
             listening: Mutex::new(None),
             kill: Mutex::new(None),
             signing_in: Mutex::new(None),
+            learning: Mutex::new(None),
             downloading: AtomicBool::new(false),
             greeted: AtomicBool::new(false),
             starting: tokio::sync::Mutex::new(()),
@@ -274,6 +281,7 @@ impl Engine {
         }
         self.refresh_account();
         self.refresh_speech();
+        self.refresh_voice();
         if self.kill.lock().unwrap().is_none() {
             let me = self.me.clone();
             // Escape twice stops everything, also while another app is in front.
@@ -419,7 +427,7 @@ impl Engine {
                 if e.generation.load(Ordering::SeqCst) != gen_now || !e.agreed() {
                     return;
                 }
-                if e.is_running() || e.speaker.is_speaking() {
+                if e.is_running() || e.speaker.is_speaking() || e.is_learning() {
                     continue;
                 }
                 if refresh.elapsed() > Duration::from_secs(600) {
@@ -537,6 +545,7 @@ impl Engine {
         }
         let needs_restart = old.assistant_name != new.assistant_name
             || old.user_name != new.user_name
+            || old.name_free != new.name_free
             || old.language != new.language
             || old.model != new.model
             || old.blocked != new.blocked;
@@ -564,6 +573,7 @@ impl Engine {
         self.edit(|l| l.thinking = false);
         if let Some(s) = self.live_session() {
             s.stop("stopped by the person");
+            self.quiet();
             self.edit(|l| {
                 l.line = "Stopped.".into();
                 l.sub = "Nothing more will be done until you ask.".into();
@@ -584,7 +594,7 @@ impl Engine {
             Mode::Speaking
         } else if self.is_running() && !l.thinking {
             Mode::Working
-        } else if l.thinking {
+        } else if l.thinking || (l.understanding && !l.muted) {
             Mode::Thinking
         } else if l.muted {
             Mode::Muted
@@ -604,6 +614,9 @@ impl Engine {
         if let Some(t) = self.signing_in.lock().unwrap().take() {
             t.abort();
         }
+        if let Some(t) = self.learning.lock().unwrap().take() {
+            t.abort();
+        }
         let work: Vec<_> = self.work.lock().unwrap().drain(..).collect();
         let me = self.arc();
         self.rt.spawn(async move {
@@ -614,6 +627,7 @@ impl Engine {
             me.downloading.store(false, Ordering::SeqCst);
             // First what matters most: the agreement, the settings and the sign-in.
             let _ = std::fs::remove_file(me.dir.join("settings.json"));
+            let _ = store::forget_voice(&me.dir);
             me.gpt.use_another_account().await;
             me.connect.forget_everything().await;
             me.mouth.set(None);
@@ -704,6 +718,7 @@ impl Backend for Engine {
             screen: slow.screen,
             control: slow.control,
             speech: l.speech.clone(),
+            known_voice: l.known_voice.clone(),
             speech_bytes,
             connections: if settings.terms_accepted == TERMS_VERSION {
                 self.connect
@@ -756,6 +771,9 @@ impl Backend for Engine {
             Action::AskScreen => permissions::ask_screen(),
             Action::AskControl => permissions::ask_control(),
             Action::DownloadSpeech => self.download_speech(),
+            Action::LearnVoice => self.learn_voice(),
+            Action::CancelLearnVoice => self.cancel_learning(),
+            Action::ForgetVoice => self.forget_voice(),
             Action::SignIn => self.sign_in(),
             Action::CancelSignIn => {
                 if let Some(t) = self.signing_in.lock().unwrap().take() {
@@ -791,6 +809,9 @@ impl Backend for Engine {
                     l.hearing = false;
                 });
                 if on {
+                    if self.is_learning() {
+                        self.cancel_learning();
+                    }
                     self.stop_listening();
                 } else {
                     self.restart_listening();
@@ -864,6 +885,9 @@ impl Backend for Engine {
                 let _ = permissions::open_url(update::RELEASES);
             }
             Action::Quit => {
+                if let Some(t) = self.learning.lock().unwrap().take() {
+                    t.abort();
+                }
                 self.stop_all();
                 self.stop_listening();
             }

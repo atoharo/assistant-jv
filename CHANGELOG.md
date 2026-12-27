@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.0.1
+
+- "Learn my voice" (Settings, Names and voice): read four sentences and ask without saying the name. Other people
+  still need the name. The voice print stays on the computer and can be deleted. A 28 MB download the first time.
+- Notices when you stop talking, not when the room goes quiet: music or a television no longer holds up the answer.
+- Starts to work out what you said while you pause, so a finished request is acted on sooner. After "and ..." or
+  "tapos ..." it waits for the rest.
+- Starts to answer while ChatGPT is still writing, and shows the words as they come.
+- Prepares the next sentence while the one before is heard, so there is no gap between them.
+- Smoother hologram: it is drawn at the full rate of the screen while anything changes, reacts to a voice at once,
+  and new words fade in.
+- New privacy notice and terms (2026-12-27).
+
 ## 1.0.0
 
 First version of Assistant JV, built on Veilrig 0.2.3. For Mac and Windows.

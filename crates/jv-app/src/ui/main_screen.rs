@@ -295,7 +295,15 @@ impl App {
 
         let mut line = Rect::from_min_size(pos2(r.min.x, holo.max.y), vec2(r.width(), 26.0));
         let c = if v.mode == Mode::Asking { WARN } else { ACCENT };
-        centred_text(ui, line.center(), status, FontId::new(BODY, semibold()), c);
+        let seen = self.fades.of("status", status);
+        centred_text(
+            ui,
+            line.center(),
+            status,
+            FontId::new(BODY, semibold()),
+            c.gamma_multiply(seen),
+        );
+        let seen = [self.fades.of("line", &big), self.fades.of("sub", &sub)];
         line = Rect::from_min_size(pos2(r.min.x, line.max.y), vec2(r.width(), words));
         let mut region = line;
         region.max.y += 2.0;
@@ -308,8 +316,8 @@ impl App {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     ui.style_mut().interaction.selectable_labels = true;
                     for (t, f, c, w) in [
-                        (&big, big_font, WHITE, big_w),
-                        (&sub, font(sub_size), SOFT, sub_w),
+                        (&big, big_font, WHITE.gamma_multiply(seen[0]), big_w),
+                        (&sub, font(sub_size), SOFT.gamma_multiply(seen[1]), sub_w),
                     ] {
                         if t.is_empty() {
                             continue;

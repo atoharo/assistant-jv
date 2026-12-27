@@ -319,6 +319,13 @@ impl Stt for PackStt {
             Check::Simple => crate::vad::may_be_speech(pcm),
         }
     }
+    fn detector(&self) -> Option<veilrig_core::audio::SpeechDetector> {
+        match &self.check {
+            #[cfg(feature = "local-stt")]
+            Check::Silero { file, .. } => crate::sherpa::live_detector(file),
+            Check::Simple => None,
+        }
+    }
     async fn prepare(&self) -> Result<()> {
         // The small one first: it is what hears the name.
         let second = Pcm::new(16_000, vec![0; 16_000]);

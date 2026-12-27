@@ -15,6 +15,7 @@ had little use on real desks yet. Expect problems, watch it while it works, and 
 ## What it can do
 
 - Wake up when you say its name ("JV", or any name you type).
+- Learn your voice from four sentences, if you like, so that you can leave out the name.
 - Open apps and websites, click, type and scroll for you, while you watch.
 - Read what is on the screen and tell you about it.
 - Connect to services you choose through MCP, such as notes or calendars, and tell you about your day.

@@ -306,6 +306,16 @@ impl Backend for Demo {
                     });
                 }
             }
+            Action::LearnVoice => {
+                v.known_voice = KnownVoice::Reading {
+                    sentence: "Good morning. Please open my calendar and tell me the plan for today.",
+                    done: 0,
+                    of: 4,
+                    again: false,
+                };
+                s.after(6000, |v| v.known_voice = KnownVoice::Yes);
+            }
+            Action::CancelLearnVoice | Action::ForgetVoice => v.known_voice = KnownVoice::No,
             Action::SignIn => {
                 v.account = Account::SigningIn;
                 s.after(3500, |v| {
