@@ -244,7 +244,11 @@ pub struct View {
     pub connections: Vec<Connection>,
     /// A newer version, if there is one.
     pub update: Option<String>,
+    /// Show the pop-up about it now. False after "Later", for a day.
+    pub update_due: bool,
     pub updating: Updating,
+    /// How long the parts of the last answer took, in plain words, for the settings page. Empty = none yet.
+    pub pace: String,
     /// Newest last: what was done, for the activity page.
     pub activity: Vec<(String, String)>,
     /// What the person asked to be remembered: (id, text).
@@ -293,6 +297,8 @@ pub enum Action {
     Restart,
     /// Download the newer version, put it in place and open it.
     InstallUpdate,
+    /// Close the pop-up about the newer version for now.
+    LaterUpdate,
     /// The download page, when that does not work.
     OpenUpdate,
     /// The UI became small / large (the engine hides or shows its own overlays).

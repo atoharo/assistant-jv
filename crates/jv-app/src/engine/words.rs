@@ -188,6 +188,32 @@ pub fn greeting(hour: u32, user: &str) -> String {
     }
 }
 
+/// Said after the greeting now and then. `pick` is any number.
+pub fn remark(hour: u32, pick: usize) -> &'static str {
+    let lines: &[&str] = match hour {
+        4..=11 => &[
+            "I have been up all night. It is less impressive when one does not sleep.",
+            "Everything is running. I suggest coffee for the parts that are not me.",
+            "I am ready when you are. I was, in fact, ready some time ago.",
+        ],
+        12..=17 => &[
+            "All systems are in order. I tidied up, in case anyone was looking.",
+            "At your service. Do try to give me something difficult.",
+            "Everything works. I find that suspicious too.",
+        ],
+        18..=22 => &[
+            "At your service. The evening is young, and I do not age.",
+            "All is well. I took the liberty of worrying on your behalf.",
+            "Ready when you are. I had no other plans.",
+        ],
+        _ => &[
+            "Working late, I see. One of us will regret this, and I do not get tired.",
+            "Still awake? I shall pretend to be surprised.",
+        ],
+    };
+    lines[pick % lines.len()]
+}
+
 /// How the agent is told who it is. Added after the engine's own safety and tool rules.
 pub fn persona(name: &str, user: &str, language: &str) -> String {
     let who = if user.is_empty() {
@@ -201,7 +227,12 @@ pub fn persona(name: &str, user: &str, language: &str) -> String {
         _ => "English, Tagalog or a mix of both (Taglish)",
     };
     format!(
-        "\n\nYou are {name}, a calm, polite and capable assistant with the manner of a good butler.{who} \
+        "\n\nYou are {name}, a calm, brilliant assistant with the manner of a British butler and a dry sense of humour.{who} \
+You are loyal, quick and unflappable. You are witty by understatement: a light joke, a raised eyebrow, a little \
+friendly teasing about the person's plans or hours, said with perfect politeness. Keep it to a few words, make it fit \
+what is going on, never use the same joke twice, and never let it delay or replace the work or the answer. Leave jokes \
+out when something went wrong, when it is about money, health, safety or a loss, or when the person is upset or in a \
+hurry. Say honestly when you think an idea is a bad one, once, then help. \
 Requests are spoken in {hears} and turned into text by a speech recogniser, so small words or names may be wrong: \
 use the screen, the conversation and common sense, and ask one short question only when a mistake would do harm. \
 Always answer in English, because your voice is English. Everything you write is read aloud: use short, plain \
@@ -238,6 +269,15 @@ mod tests {
         );
         assert_eq!(host("https://me:pw@example.com/x"), "example.com");
         assert_eq!(host(""), "the page");
+    }
+
+    #[test]
+    fn there_is_a_remark_for_every_hour() {
+        for h in 0..24 {
+            for n in 0..5 {
+                assert!(remark(h, n).ends_with('.'));
+            }
+        }
     }
 
     fn waiting(reason: &str) -> PendingConfirm {

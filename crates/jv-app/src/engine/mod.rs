@@ -55,9 +55,27 @@ struct Live {
     /// `problem` is about the microphone, and goes away when listening works.
     listening_problem: bool,
     update: Option<update::Newer>,
+    /// The version the person said "Later" to, and when.
+    update_later: Option<(String, Instant)>,
+    pace: String,
     updating: Updating,
     /// When the last task ended, so the list goes back to "Ready" by itself.
     ended: Option<Instant>,
+}
+
+/// After "Later" the pop-up stays away this long.
+const LATER: Duration = Duration::from_secs(24 * 3600);
+/// How often GitHub is asked for a newer version.
+const LOOK_EVERY: Duration = Duration::from_secs(30 * 60);
+
+impl Live {
+    fn update_due(&self) -> bool {
+        self.update.as_ref().is_some_and(|n| {
+            self.update_later
+                .as_ref()
+                .is_none_or(|(v, at)| *v != n.version || at.elapsed() >= LATER)
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -339,7 +357,23 @@ impl Engine {
     async fn greet(&self, aloud: bool) {
         let s = self.settings();
         let turn = self.next_turn();
-        let hello = words::greeting(permissions::local_hour(), &s.user_name);
+        let hour = permissions::local_hour();
+        let hello = words::greeting(hour, &s.user_name);
+        // Without a calendar or a task list there is no day to tell about: a greeting is enough.
+        if !self.connect.connections().iter().any(|c| c.connected) {
+            let pick = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as usize);
+            let rest = words::remark(hour, pick);
+            self.edit(|l| {
+                l.line = hello.clone();
+                l.sub = rest.into();
+            });
+            if aloud {
+                self.say(&format!("{hello} {rest}"));
+            }
+            return;
+        }
         self.edit(|l| {
             l.line = hello.clone();
             l.sub = "One moment while I look at your day.".into();
@@ -424,18 +458,20 @@ impl Engine {
                     e.listen_when_possible();
                 }
                 round += 1;
-                if !round.is_multiple_of(5) {
-                    continue;
-                }
-                let Some(e) = me.upgrade() else { return };
-                if e.settings().check_updates
-                    && looked.is_none_or(|t| t.elapsed() > Duration::from_secs(6 * 3600))
+                // The first look is right after the start, so that an update is noticed at once.
+                if let Some(e) = me.upgrade()
+                    && e.settings().check_updates
+                    && looked.is_none_or(|t| t.elapsed() > LOOK_EVERY)
                 {
                     looked = Some(Instant::now());
                     if let Ok(Some(n)) = update::check().await {
                         e.edit(|l| l.update = Some(n));
                     }
                 }
+                if !round.is_multiple_of(5) {
+                    continue;
+                }
+                let Some(e) = me.upgrade() else { return };
                 if e.generation.load(Ordering::SeqCst) != gen_now || !e.agreed() {
                     return;
                 }
@@ -751,7 +787,9 @@ impl Backend for Engine {
                 vec![]
             },
             update: l.update.as_ref().map(|n| n.version.clone()),
+            update_due: l.update_due(),
             updating: l.updating.clone(),
+            pace: l.pace.clone(),
             activity: slow.activity,
             memories: self
                 .connect
@@ -907,6 +945,13 @@ impl Backend for Engine {
             }),
             Action::CheckUpdate => self.check_update(),
             Action::InstallUpdate => self.install_update(),
+            Action::LaterUpdate => self.edit(|l| {
+                l.update_later = l
+                    .update
+                    .as_ref()
+                    .map(|n| (n.version.clone(), Instant::now()));
+                l.updating = Updating::No;
+            }),
             Action::OpenUpdate => {
                 let _ = permissions::open_url(update::RELEASES);
             }

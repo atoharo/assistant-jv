@@ -452,6 +452,7 @@ impl Backend for Demo {
                 v.problem = None;
                 v.usage_limit = false;
             }
+            Action::LaterUpdate => v.update_due = false,
             // The demo opens nothing outside itself.
             Action::OpenUrl(_)
             | Action::OpenUpdate
