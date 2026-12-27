@@ -53,6 +53,10 @@ pub enum OverlayItem {
     Cursor { at: Point },
     /// A click ripple at `at` (the AI cursor jumps there first if it is elsewhere).
     Click { at: Point },
+    /// He turns the wheel at `at`: positive `dy` is down, positive `dx` is right.
+    Scroll { at: Point, dx: i32, dy: i32 },
+    /// Keys are being pressed (`on`), or that is over.
+    Typing { on: bool },
     /// The display area (a monitor) the agent is working on; the top bar moves there.
     Focus { rect: Rect },
     /// Text for the floating top bar: the current action, thought or live transcript.
@@ -70,6 +74,9 @@ pub trait Overlay: Send + Sync {
     fn draw(&self, item: OverlayItem) -> Result<OverlayId>;
     fn remove(&self, id: OverlayId) -> Result<()>;
     fn clear(&self) -> Result<()>;
+    /// Called just before a picture of the screen is taken for the model. An overlay that the
+    /// system cannot keep out of pictures by itself has to be gone when this returns.
+    fn before_capture(&self) {}
     /// Screen rectangles of the overlay's own buttons (Stop, Allow, Deny, Stop listening) while
     /// they are showing. The agent must never click them: that would stop itself or answer its
     /// own question.

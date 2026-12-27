@@ -132,7 +132,9 @@ impl Engine {
             person: self.confirms.clone(),
             full_control: self.settings().full_control,
         });
+        let pointer = crate::pointer::shared(&platform);
         Ok(Agent::new(platform, self.provider(), self.config())
+            .with_overlay(pointer)
             .with_talk(self.talk.clone())
             .with_confirmer(confirmer)
             .with_extra_tools(self.connect.tools()))

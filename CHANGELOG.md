@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- His own pointer: while he uses the computer, a small arrow of light shows where he goes, clicks, types and scrolls.
+  It takes no clicks, is not in his pictures of the screen, and goes away soon after the last step.
+
 ## 1.0.5
 
 - Permissions on a Mac after an update: "Allow" now clears the entry of the version before, which looked switched on
