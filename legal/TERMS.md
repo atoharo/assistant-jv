@@ -1,6 +1,6 @@
 # Terms of use
 
-Version 2026-12-27. Assistant JV is free, open-source software made by volunteers
+Version 2026-12-27.2. Assistant JV is free, open-source software made by volunteers
 (`https://github.com/atoharo/assistant-jv`). "We" means the people who contribute to it. By accepting
 these terms or using the app, you agree to them. If you do not agree, do not use the app.
 

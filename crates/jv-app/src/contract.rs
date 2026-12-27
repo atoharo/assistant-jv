@@ -306,7 +306,7 @@ pub enum Action {
 }
 
 /// Bumped whenever TERMS.md or PRIVACY.md changes in substance: people are asked again.
-pub const TERMS_VERSION: &str = "2026-12-27";
+pub const TERMS_VERSION: &str = "2026-12-27.2";
 
 pub trait Backend: Send + Sync {
     fn view(&self) -> View;

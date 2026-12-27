@@ -1,6 +1,6 @@
 # Disclaimer
 
-Version 2026-12-27.
+Version 2026-12-27.2.
 
 ## Independent project
 

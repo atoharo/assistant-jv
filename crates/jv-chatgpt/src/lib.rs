@@ -221,10 +221,10 @@ fn classify(status: u16, code: &str) -> AuthError {
         | "rate_limit_exceeded"
         | "server_error" => Problem::Busy.into(),
         "subscription_sharing_unsupported_capability" => AuthError::other(
-            "This ChatGPT model cannot do what Assistant JV needs. Choose another model in Settings.",
+            "This ChatGPT model cannot do what Assistant JV needs. Choose another model in Options.",
         ),
         "model_not_found" => AuthError::other(
-            "That ChatGPT model is not available to you. Choose another model in Settings.",
+            "That ChatGPT model is not available to you. Choose another model in Options.",
         ),
         "context_length_exceeded" => {
             AuthError::other("This task got too long for ChatGPT. Please start a new one.")

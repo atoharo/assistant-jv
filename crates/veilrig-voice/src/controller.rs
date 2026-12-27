@@ -1462,7 +1462,7 @@ fn plain_error(e: &veilrig_core::Error) -> String {
     tracing::warn!("speech recognition: {e}");
     let t = e.to_string();
     if matches!(e, Error::Config(_)) {
-        "The speech files on this computer are missing or damaged. Open Settings and download the speech pack again.".into()
+        "The speech files on this computer are missing or damaged. Open Options and download the speech pack again.".into()
     } else if t.contains("request failed") || t.contains("returned ") {
         "I could not reach the speech service. Check your connection, then say it again.".into()
     } else {

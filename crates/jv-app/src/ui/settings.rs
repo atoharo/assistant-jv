@@ -512,7 +512,7 @@ impl App {
         small(
             ui,
             "After an update, the switch in System Settings can look on although it belongs to the version \
-             before. Press Allow here first, then turn the switch on, then restart me.",
+             before. Press Allow here first, then turn the switch on, then restart me. If I am not in the list, press + under it and choose me in Applications.",
         );
         ui.add_space(6.0);
         if button(ui, "Restart now", Look::Ghost).clicked() {
