@@ -4,7 +4,9 @@
 #   build-app.sh <version> <path to the (universal) assistant-jv binary> <output dir>
 #
 # Signing: with SIGN_IDENTITY set (a "Developer ID Application: ..." identity already in the
-# keychain) the app and the disk image are signed, ready for notarization. Without it the app
+# keychain) the app and the disk image are signed, ready for notarization. With SIGN_SELF (the
+# fingerprint from use-signing-key.sh) the app is signed with the project's own free certificate:
+# macOS still warns at the first start, but an update keeps the permissions. Without both the app
 # gets an ad-hoc signature: it runs, but macOS warns the first time it is opened, and asks for
 # the Microphone, Screen Recording and Accessibility permissions again after an update.
 set -euo pipefail
@@ -31,6 +33,8 @@ cp "$ROOT/LICENSE" "$ROOT/NOTICE" "$ROOT"/legal/* "$APP/Contents/Resources/Legal
 SIGN=(--force --options runtime --entitlements "$HERE/entitlements.plist")
 if [ -n "${SIGN_IDENTITY:-}" ]; then
   codesign "${SIGN[@]}" --timestamp --sign "$SIGN_IDENTITY" "$APP"
+elif [ -n "${SIGN_SELF:-}" ]; then
+  codesign "${SIGN[@]}" --timestamp=none --sign "$SIGN_SELF" "$APP"
 else
   codesign "${SIGN[@]}" --sign - "$APP"
 fi

@@ -2,3 +2,14 @@
 *.log
 .env
 .claude/settings.local.json
+# Never in the code: keys, certificates and passwords. They live in GitHub's encrypted secrets.
+.env.*
+*.pem
+*.p12
+*.pfx
+*.key
+*.cer
+*.mobileprovision
+*.keychain*
+id_rsa*
+id_ed25519*

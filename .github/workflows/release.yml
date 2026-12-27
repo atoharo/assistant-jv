@@ -9,6 +9,8 @@
 #
 # Signing is optional. Without these secrets the macOS app is only ad-hoc signed and people have to
 # allow it in System Settings. The Windows installer is not signed.
+#   MAC_SIGNING_KEY  (the project's own free certificate, from packaging/macos/make-signing-key.sh: the
+#   warning stays, but updates keep the permissions. Publishing needs this one or the next ones.)
 #   APPLE_CERTIFICATE (base64 .p12), APPLE_CERTIFICATE_PASSWORD, APPLE_ID, APPLE_TEAM_ID,
 #   APPLE_APP_PASSWORD  (sign with Developer ID, notarize and staple)
 #
@@ -113,6 +115,7 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
       JV_UPDATE_KEY: ${{ needs.prepare.outputs.update_key }}
       MACOSX_DEPLOYMENT_TARGET: "12.0"
+      PUBLISH: ${{ inputs.publish || github.ref_type == 'tag' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -169,6 +172,21 @@ jobs:
           id=$(security find-identity -v -p codesigning "$KEYCHAIN" | grep "Developer ID Application" | head -1 | sed -E 's/.*"(.*)"/\1/')
           test -n "$id"
           echo "SIGN_IDENTITY=$id" >> "$GITHUB_ENV"
+      - name: Set up the project's own certificate (only when its secret exists, and no Developer ID)
+        env:
+          MAC_SIGNING_KEY: ${{ secrets.MAC_SIGNING_KEY }}
+        run: |
+          if [ -n "${SIGN_IDENTITY:-}" ]; then exit 0; fi
+          if [ -z "$MAC_SIGNING_KEY" ]; then
+            if [ "$PUBLISH" = "true" ]; then
+              echo "::error::The secret MAC_SIGNING_KEY is missing: with this version people would lose their permissions."
+              exit 1
+            fi
+            echo "No certificate: the app is signed ad hoc."; exit 0
+          fi
+          id=$(bash packaging/macos/use-signing-key.sh)
+          test ${#id} -eq 40
+          echo "SIGN_SELF=$id" >> "$GITHUB_ENV"
       # The universal program is made; the build folders are large, and the disk image needs room.
       - name: Free disk space (a build by hand keeps them for the cache)
         if: github.ref_type == 'tag'
@@ -190,6 +208,9 @@ jobs:
           hdiutil attach dist/*.dmg -mountpoint "$RUNNER_TEMP/dmg" -nobrowse -readonly
           app="$RUNNER_TEMP/dmg/Assistant JV.app"
           codesign --verify --strict "$app"
+          # What macOS ties the permissions to. With a certificate it must not name this one build.
+          codesign --display --requirements - "$app" 2>&1 | tee needs.txt
+          if [ -n "${SIGN_SELF:-}${SIGN_IDENTITY:-}" ]; then ! grep -q cdhash needs.txt; fi
           lipo "$app/Contents/MacOS/assistant-jv" -verify_arch arm64 x86_64
           test "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = "io.github.atoharo.assistant-jv"
           for f in TERMS.md PRIVACY.md DISCLAIMER.md THIRD_PARTY.md ONNXRUNTIME_NOTICES.txt LICENSE NOTICE; do
